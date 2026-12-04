@@ -3,9 +3,43 @@
 A C++20 Linux viewer that turns an S-57 Electronic Navigational Chart
 (ENC) cell into a 3D seafloor. The default NOAA demo covers President Roads
 and Boston Inner Harbor using cell [US5BOSCD](https://www.charts.noaa.gov/ENCs/US5BOSCD.zip).
-New York Harbor examples are listed below.
 The viewer starts on a submerged flyover with the water surface overhead.
 Take over with the keyboard and mouse, or switch to a view from above.
+
+## Screenshots
+
+These Vulkan captures use the default 1× land elevation and 12× seabed
+relief. Download each NOAA cell with `bash scripts/download-demo.sh --cell CELL_ID`.
+
+### New York Harbor overview
+
+![Shaded seabed channels and shoals alongside the yellow shoreline of New York Harbor](docs/screenshots/new-york-harbor-depth.jpg)
+
+NOAA cell `US4NY1AQ` with `--style depth --grid-m 40` and USGS 3DEP land elevations.
+
+### New York underwater flyover
+
+![Submerged view of a steep channel bank with the water surface overhead and an orange depth marker](docs/screenshots/new-york-underwater.jpg)
+
+NOAA cell `US5NYCEG` with `--style underwater` at the default 12 m grid spacing.
+
+### Boston Harbor depth contours
+
+![Depth contours along the channel edges between the islands of Boston Harbor](docs/screenshots/boston-harbor-contours.jpg)
+
+NOAA cell `US5BOSCD` with `--style contours` at the default 12 m grid spacing.
+
+### Bar Harbor monochrome relief
+
+![Monochrome shading of shoreline ridges and seabed relief near Bar Harbor](docs/screenshots/bar-harbor-relief.jpg)
+
+NOAA cell `US5ME2GM` with `--style relief`, a 12 m grid, and USGS 3DEP land elevations.
+
+### Hudson Highlands terrain
+
+![Shaded hills and ridges along the Hudson River above the charted riverbed](docs/screenshots/hudson-highlands-3dep.jpg)
+
+NOAA cell `US5NYCLG` with `--style depth --grid-m 20` and a [USGS 3DEP elevation raster](#add-a-land-elevation-raster).
 
 ## Build and run
 

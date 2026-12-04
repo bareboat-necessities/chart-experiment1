@@ -1,6 +1,7 @@
 #include "terrain.hpp"
 #include "elevation_raster.hpp"
 #include "enc_features.hpp"
+#include "enc_land_sources.hpp"
 
 #include <algorithm>
 #include <array>
@@ -557,17 +558,11 @@ std::vector<Sample> readLandSamples(GDALDataset& dataset, OGRCoordinateTransform
     });
 
     std::vector<Sample> samples;
-    for (int i = 0; i < dataset.GetLayerCount(); ++i) {
-        auto* layer = dataset.GetLayer(i);
-        if (!layer) {
-            continue;
-        }
-        const std::string_view name(layer->GetName());
-        // Elevations on these surfaces describe their water or ice, rather than the ground.
-        if (name == "LAKARE" || name == "ICEARE" || layer->GetLayerDefn()->GetFieldIndex("ELEVAT") < 0) {
-            continue;
-        }
+    for (const auto name : naturalLandElevationLayers) {
         visitFeatures(dataset, name.data(), [&](const OGRFeature& feature, const OGRGeometry& geometry) {
+            if (!isNaturalLandElevation(name, field(feature, "CATSLO"))) {
+                return;
+            }
             const auto height = field(feature, "ELEVAT");
             if (!height || !isElevationGeometry(geometry)) {
                 return;
@@ -581,8 +576,6 @@ std::vector<Sample> readLandSamples(GDALDataset& dataset, OGRCoordinateTransform
                 })) {
                 return;
             }
-            // ELEVAT locates natural ground or the base of a structure. An areal feature does
-            // not identify a measurement location, so only points and lines guide the terrain.
             sampleElevation(*project(geometry, projection), *height + datumOffset, step * 1.25, samples);
         });
     }

@@ -36,19 +36,26 @@ int datumCode(const OGRFeature& feature, const char* name) {
     return index >= 0 && feature.IsFieldSetAndNotNull(index) ? feature.GetFieldAsInteger(index) : 0;
 }
 
-bool unavailableDepth(const OGRFeature& feature) {
+enum class DepthQuality { charted, unknown, reference };
+
+DepthQuality depthQuality(const OGRFeature& feature) {
     const int index = feature.GetFieldIndex("QUASOU");
     if (index < 0 || !feature.IsFieldSetAndNotNull(index)) {
-        return false;
+        return DepthQuality::charted;
     }
+    auto quality = DepthQuality::charted;
     auto codes = feature.GetFieldAsStringList(index);
     for (; codes && *codes; ++codes) {
         const std::string_view code(*codes);
         if (code == "2" || code == "5") { // Depth unknown or no bottom found at the value shown.
-            return true;
+            return DepthQuality::unknown;
+        }
+        if (code == "3" || code == "4" || code == "7" || code == "8" || code == "9") {
+            // A questionable or reported sounding, or a clearance when least depth is unknown.
+            quality = DepthQuality::reference;
         }
     }
-    return false;
+    return quality;
 }
 
 Geometry project(const OGRGeometry& source, OGRCoordinateTransformation& projection) {
@@ -188,6 +195,101 @@ void appendMarker(Mesh& mesh, const OGRPoint& position, double height, double gr
     }
 }
 
+void appendUnknownDepthMarker(Mesh& mesh, const OGRPoint& position, double gridMeters) {
+    if (!std::isfinite(position.getX()) || !std::isfinite(position.getY())) {
+        return;
+    }
+    if (mesh.vertices.size() > std::numeric_limits<std::uint32_t>::max() - 8) {
+        throw std::runtime_error("Too many chart feature vertices");
+    }
+    const auto x = static_cast<float>(position.getX());
+    const auto z = static_cast<float>(-position.getY());
+    // Both crossed bars lie at the waterline. They identify the chart position
+    // of a hazard whose top is not located by a usable least depth.
+    const auto length = static_cast<float>(std::clamp(gridMeters * 0.65, 4.0, 25.0));
+    const float width = length * 0.18F;
+    const auto code = materialCode(VertexMaterial::unknownDepthFeature);
+    for (const float slope : {1.0F, -1.0F}) {
+        const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+        mesh.vertices.insert(mesh.vertices.end(), {
+            {x - length - slope * width, 0.0F, z - slope * length + width, 0.0F, 1.0F, 0.0F, code},
+            {x + length - slope * width, 0.0F, z + slope * length + width, 0.0F, 1.0F, 0.0F, code},
+            {x + length + slope * width, 0.0F, z + slope * length - width, 0.0F, 1.0F, 0.0F, code},
+            {x - length + slope * width, 0.0F, z - slope * length - width, 0.0F, 1.0F, 0.0F, code},
+        });
+        mesh.indices.insert(mesh.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+    }
+}
+
+constexpr std::array<std::string_view, 19> marineHazardLayers{
+    "OBSTRN", "UWTROC", "WRECKS", "MARCUL", "FSHFAC", "CBLSUB",
+    "OFSPLF", "PONTON", "FLODOC", "HULKES", "LITFLT", "LITVES", "OILBAR",
+    "BOYCAR", "BOYINB", "BOYISD", "BOYLAT", "BOYSAW", "BOYSPP"
+};
+
+// These structures can also be placed inland, beyond reach of a vessel.
+constexpr std::array<std::string_view, 13> waterEdgeHazardLayers{
+    "PIPSOL", "PILPNT", "MORFAC", "SLCONS", "PYLONS", "DYKCON", "DAMCON", "GATCON",
+    "BCNCAR", "BCNISD", "BCNLAT", "BCNSAW", "BCNSPP"
+};
+
+bool marineHazardLayer(std::string_view name) {
+    return std::ranges::find(marineHazardLayers, name) != marineHazardLayers.end();
+}
+
+bool waterEdgeHazardLayer(std::string_view name) {
+    return std::ranges::find(waterEdgeHazardLayers, name) != waterEdgeHazardLayers.end();
+}
+
+class ChartWater {
+public:
+    explicit ChartWater(GDALDataset& dataset) {
+        for (const auto* name : {"DEPARE", "DRGARE", "UNSARE"}) {
+            if (auto* layer = dataset.GetLayerByName(name)) {
+                layer->ResetReading();
+                while (auto feature = Feature(layer->GetNextFeature(), &OGRFeature::DestroyFeature)) {
+                    const auto* geometry = feature->GetGeometryRef();
+                    if (geometry && !geometry->IsEmpty()) {
+                        auto& area = areas_.emplace_back(Geometry(geometry->clone()), OGREnvelope{});
+                        area.geometry->getEnvelope(&area.bounds);
+                    }
+                }
+            }
+        }
+    }
+
+    bool touches(const OGRGeometry& geometry) const {
+        OGREnvelope bounds;
+        geometry.getEnvelope(&bounds);
+        return std::ranges::any_of(areas_, [&](const Area& area) {
+            return area.bounds.Intersects(bounds) && area.geometry->Intersects(&geometry);
+        });
+    }
+
+private:
+    struct Area {
+        Geometry geometry;
+        OGREnvelope bounds;
+    };
+    std::vector<Area> areas_;
+};
+
+bool depthUnspecifiedForHazard(const OGRFeature& feature, std::string_view name,
+                               const OGRGeometry& geometry, const ChartWater& water) {
+    const bool marine = marineHazardLayer(name);
+    if (!marine && !waterEdgeHazardLayer(name)) {
+        return false;
+    }
+    const auto waterLevel = datumCode(feature, "WATLEV");
+    if (waterLevel == 2 || datumCode(feature, "CONDTN") == 5) {
+        return false; // Always dry or planned construction.
+    }
+    if ((name == "CBLSUB" || name == "PIPSOL") && numericField(feature, "BURDEP").value_or(0.0) > 0.0) {
+        return false;
+    }
+    return marine || waterLevel != 0 || water.touches(geometry);
+}
+
 // These DRVAL1/DRVAL2 values describe a feature or route, rather than an
 // adjacent depth area which is already used by the terrain mesher.
 constexpr std::array<std::string_view, 13> featureDepthLayers{
@@ -212,17 +314,23 @@ void addValue(std::vector<FeatureHeight>& heights, std::optional<double> value,
 std::vector<FeatureHeight> readHeights(const OGRFeature& feature, std::string_view layerName,
                                        const OGRGeometry& geometry) {
     std::vector<FeatureHeight> values;
-    if (!unavailableDepth(feature)) {
-        const auto addDepth = [&](const char* name) {
-            if (const auto depth = numericField(feature, name)) {
-                addValue(values, -*depth, VertexMaterial::depthFeature);
-            }
-        };
-        addDepth("VALSOU");
-        if (std::ranges::find(featureDepthLayers, layerName) != featureDepthLayers.end()) {
-            addDepth("DRVAL1");
-            addDepth("DRVAL2");
+    const auto quality = depthQuality(feature);
+    const auto addDepth = [&](const char* name, VertexMaterial material) {
+        if (const auto depth = numericField(feature, name)) {
+            addValue(values, -*depth, material);
         }
+    };
+    if (quality != DepthQuality::unknown) {
+        const bool actual = quality == DepthQuality::charted && datumCode(feature, "CONDTN") != 5;
+        addDepth("VALSOU", actual
+            ? VertexMaterial::depthFeature : VertexMaterial::depthLimitFeature);
+    }
+    // Where VALSOU exists, its quality flag does not cancel a separate range.
+    // For a gate, berth, or route with DRVAL alone, quality describes that depth.
+    const bool usableRange = quality != DepthQuality::unknown || feature.GetFieldIndex("VALSOU") >= 0;
+    if (usableRange && std::ranges::find(featureDepthLayers, layerName) != featureDepthLayers.end()) {
+        addDepth("DRVAL1", VertexMaterial::depthLimitFeature);
+        addDepth("DRVAL2", VertexMaterial::depthLimitFeature);
     }
 
     auto height = numericField(feature, "HEIGHT");
@@ -265,7 +373,8 @@ bool possibleFeatureLayer(OGRLayer& layer, std::string_view name) {
             return true;
         }
     }
-    return std::ranges::find(featureDepthLayers, name) != featureDepthLayers.end();
+    return marineHazardLayer(name) || waterEdgeHazardLayer(name) ||
+        std::ranges::find(featureDepthLayers, name) != featureDepthLayers.end();
 }
 
 } // namespace
@@ -273,6 +382,7 @@ bool possibleFeatureLayer(OGRLayer& layer, std::string_view name) {
 void appendChartFeatures(GDALDataset& dataset, OGRCoordinateTransformation& projection,
                          Mesh& mesh, double gridMeters, double elevationOffsetMeters) {
     const ChartDatums datums(dataset, projection, elevationOffsetMeters);
+    const ChartWater water(dataset);
     for (int i = 0; i < dataset.GetLayerCount(); ++i) {
         auto* layer = dataset.GetLayer(i);
         if (!layer) {
@@ -290,7 +400,11 @@ void appendChartFeatures(GDALDataset& dataset, OGRCoordinateTransformation& proj
                 continue;
             }
             const auto heights = readHeights(*feature, name, *geometry);
-            if (heights.empty()) {
+            const bool knownDepth = std::ranges::any_of(heights, [](const FeatureHeight& height) {
+                return height.material == VertexMaterial::depthFeature;
+            });
+            const bool showUnknown = !knownDepth && depthUnspecifiedForHazard(*feature, name, *geometry, water);
+            if (heights.empty() && !showUnknown) {
                 continue;
             }
             const auto projected = project(*geometry, projection);
@@ -300,9 +414,14 @@ void appendChartFeatures(GDALDataset& dataset, OGRCoordinateTransformation& proj
                     // For cranes an explicit VERDAT describes clearance only.
                     const int datum = name == "CRANES" && height.material != VertexMaterial::clearanceFeature
                         ? 0 : featureDatum;
-                    const double offset = height.material == VertexMaterial::depthFeature
+                    const bool waterDepth = height.material == VertexMaterial::depthFeature ||
+                                            height.material == VertexMaterial::depthLimitFeature;
+                    const double offset = waterDepth
                         ? 0.0 : datums.offsetAt(point, datum);
                     appendMarker(mesh, point, height.value + offset, gridMeters, height.material);
+                }
+                if (showUnknown) {
+                    appendUnknownDepthMarker(mesh, point, gridMeters);
                 }
             };
             visitPositions(*projected, addMarkers);

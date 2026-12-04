@@ -240,7 +240,7 @@ void Camera::look(float yawChange, float pitchChange) {
 }
 
 void Camera::move(float forward, float side, float vertical, float speedFactor, float seconds,
-                  float exaggeration) {
+                  float depthExaggeration) {
     touring_ = false;
     const Vec3 ahead = heading(yaw_, pitch_);
     const Vec3 right = unit(cross(ahead, {0, 1, 0}));
@@ -250,7 +250,7 @@ void Camera::move(float forward, float side, float vertical, float speedFactor, 
     }
     const float speed = underwater_ ? std::clamp(span_ * 0.012f, 2.0f, 80.0f) : span_ * 0.075f;
     if (underwater_) {
-        step.y /= exaggeration;
+        step.y /= depthExaggeration;
     }
     eye_ = eye_ + step * (speed * speedFactor * seconds);
     eye_.y = underwater_ ? std::clamp(eye_.y, -maxDiveDepth_ * 0.85f, -maxDiveDepth_ * 0.01f)
@@ -283,8 +283,8 @@ void Camera::positionTourCamera() {
     pitch_ = std::atan2(offset.y, std::hypot(offset.x, offset.z));
 }
 
-Frame Camera::frame(float aspect, float exaggeration, TerrainStyle style) const {
-    const Vec3 eye{eye_.x, underwater_ ? eye_.y * exaggeration : eye_.y, eye_.z};
+Frame Camera::frame(float aspect, float depthExaggeration, float landExaggeration, TerrainStyle style) const {
+    const Vec3 eye{eye_.x, underwater_ ? eye_.y * depthExaggeration : eye_.y, eye_.z};
     const auto farPlane = span_ * 8.0f + std::sqrt(dot(eye, eye));
     const float nearPlane = underwater_ ? 0.2f : std::max(0.5f, span_ * 0.0004f);
     const float fog = underwater_ ? std::clamp(span_ * 0.115f, 80.0f, 1200.0f) : span_ * 1.45f;
@@ -293,7 +293,7 @@ Frame Camera::frame(float aspect, float exaggeration, TerrainStyle style) const 
         style = TerrainStyle::depth;
     }
     return {multiply(projection, viewMatrix(eye, heading(yaw_, pitch_))),
-            {eye.x, eye.y, eye.z}, exaggeration, fog, depthRange_, style};
+            {eye.x, eye.y, eye.z}, depthExaggeration, fog, depthRange_, style, landExaggeration};
 }
 
 } // namespace harbor

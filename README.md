@@ -55,13 +55,17 @@ passing the base file.
 S-63 encrypted charts and S-101 cells require a separate importer.
 
 ```sh
-./build/harbor-flyover --grid-m 20 --exaggeration 4 /path/to/cell.000
+./build/harbor-flyover --grid-m 20 --land-exaggeration 1 --depth-exaggeration 12 /path/to/cell.000
 ./build/harbor-flyover --style relief
 ./build/harbor-flyover --prepare
 ```
 
-The default grid spacing is 12 m and the viewer starts at 8× vertical relief.
-Use `--exaggeration 1` for true vertical scale. The Hudson Highlands cell
+The default grid spacing is 12 m. The viewer shows land at 1× and exaggerates
+the seabed at 12×. Control each scale through `--land-exaggeration` and
+`--depth-exaggeration`. The seabed scale also applies to underwater feature
+depths and the land scale applies to above-water elevation and clearance
+markers. The original `--exaggeration` option sets both scales, so
+`--exaggeration 1` gives true vertical scale throughout. The Hudson Highlands cell
 `US5NYCLG` and Bar Harbor cell `US5ME2GM` make good land-elevation examples.
 Increase `--grid-m` for larger cells or a smaller mesh. The regular grid is
 limited to 750,000 sample sites. `--prepare` builds or verifies the cache
@@ -82,7 +86,7 @@ For the Hudson Highlands, this example fetches a USGS 3DEP crop at a requested
 bash scripts/download-demo.sh --cell US5NYCLG
 python3 scripts/download-3dep.py --bbox -74.035 41.242 -73.940 41.333 \
   --output data/hudson-highlands-3dep.tif
-./build/harbor-flyover --style depth --exaggeration 1 \
+./build/harbor-flyover --style depth \
   --dem data/hudson-highlands-3dep.tif data/ENC_ROOT/US5NYCLG/US5NYCLG.000
 ```
 
@@ -114,7 +118,8 @@ raster to the desired vertical datum before importing it. NOAA's
 | Space | Pause or resume the flyover |
 | Home | Restart the flyover |
 | V | Cycle underwater, shaded depth, monochrome relief, and shaded depth with contours |
-| − / = | Decrease or increase vertical relief |
+| − / = | Decrease or increase seabed relief |
+| [ / ] | Decrease or increase land relief |
 | Esc | Quit |
 
 ## From ENC to Vulkan
@@ -130,19 +135,28 @@ value takes priority. A spatial index limits interpolation between observations
 to nearby soundings and contour samples. Grid masks block samples across land
 or uncharted areas and constrain estimates to charted depth bands.
 
-Land terrain uses charted ground elevations (`ELEVAT`), including `LNDELV`
-spot heights and elevation contours. Interpolation stays on dry land and
-fades toward the flat reference surface where the chart has sparse ground data.
+ENC land relief uses natural ground elevations (`ELEVAT`) from `LNDELV` spot
+heights and contours, natural coastlines and slopes, and ground heights at
+vegetation. Use a bare-earth DEM for detailed land relief. Buildings, landmarks,
+and shoreline constructions remain individual chart features. Interpolation
+stays on dry land and fades toward the reference surface where observations
+are sparse.
 
 | Marker in the color views | Chart value |
 | --- | --- |
-| Orange | Feature least depth (`VALSOU`) or a charted depth limit (`DRVAL1` or `DRVAL2`) |
+| Orange | Charted physical depth or drying height (`VALSOU`) of a feature |
+| Red cross | Vessel-contact feature whose physical depth or height is unknown |
+| Blue | Charted depth limit (`DRVAL1` or `DRVAL2`), a safe-clearance value, or an uncertain depth report |
 | Violet | Object elevation (`HEIGHT`), height above a known base (`VERLEN` plus `ELEVAT`), or a charted spot elevation |
 | Cyan | Bridge, cable, or other charted vertical clearance |
 
-Markers show the location and vertical value of a chart feature. A marker
-on a line or area uses a representative location on that geometry.
-The mark depicts the chart value as a symbol, with no inferred object dimensions.
+Contact features include wrecks, underwater rocks, obstructions, marine
+structures, and floating objects. A red position-only symbol sits at chart
+datum. It still identifies a feature when the cell has no usable sounding for
+it. Numeric markers use the charted vertical value. A marker on a line or
+area uses a representative location within the charted feature geometry.
+The symbols have display dimensions and the seafloor remains an interpolation
+of the chart's bathymetric observations.
 
 Soundings and land elevations can have different vertical datums. With the
 default zero offset, the scene draws values relative to their chart references.
@@ -165,7 +179,7 @@ cell and its numeric updates, grid spacing, raster dependencies and order,
 elevation offsets, and cache version. A cache hit skips terrain reconstruction
 and reuses the projected mesh. The renderer uploads the cached
 mesh to device-local Vulkan buffers once and draws it with an indexed draw
-each frame. The camera and relief multiplier are shader parameters.
+each frame. The camera and both relief multipliers are shader parameters.
 
 The seafloor is interpolated between sparse, cartographically selected ENC
 features. Grid spacing controls rendering detail. The derived surface can

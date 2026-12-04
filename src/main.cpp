@@ -30,6 +30,9 @@ using harbor::TerrainStyle;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::string_view demoCell = "data/ENC_ROOT/US5BOSCD/US5BOSCD.000";
+constexpr float minDepthExaggeration = 1.0f;
+constexpr float minLandExaggeration = 0.1f;
+constexpr float maxExaggeration = 25.0f;
 
 struct Options {
     fs::path cell{demoCell};
@@ -37,7 +40,8 @@ struct Options {
     double gridMeters{12.0};
     double elevationOffsetMeters{};
     std::vector<harbor::ElevationRaster> rasters;
-    float exaggeration{8.0f};
+    float depthExaggeration{12.0f};
+    float landExaggeration{1.0f};
     TerrainStyle style{TerrainStyle::underwater};
     int frames{};
     bool cache{true};
@@ -54,7 +58,9 @@ void printHelp() {
         "  --elevation-offset-m N  Add N metres to align chart elevations to sounding datum\n"
         "  --dem PATH           Land elevations from local GeoTIFF or SRTM HGT (repeatable)\n"
         "  --dem-offset-m N     Add N metres to elevations from the preceding --dem\n"
-        "  --exaggeration N     Vertical relief multiplier (1–25, default 8)\n"
+        "  --depth-exaggeration N  Seabed relief multiplier (1–25, default 12)\n"
+        "  --land-exaggeration N   Land relief multiplier (0.1–25, default 1)\n"
+        "  --exaggeration N        Set both relief multipliers (1–25)\n"
         "  --style STYLE        underwater, depth, relief, or contours (default underwater)\n"
         "  --prepare            Build or verify the mesh cache without opening a window\n"
         "  --cache-dir PATH     Override the XDG cache directory\n"
@@ -63,7 +69,7 @@ void printHelp() {
         "  --validation         Enable the Khronos Vulkan validation layer\n"
         "  -h, --help           Show this help\n\n"
         "WASD fly  |  Q/E down/up  |  Shift boost  |  Right drag or arrows look\n"
-        "T tour  |  Space pause tour  |  Home restart tour  |  V style  |  -/= relief  |  Esc quit\n";
+        "T tour  |  Space pause tour  |  Home restart tour  |  V style  |  -/= depth  |  [/] land  |  Esc quit\n";
 }
 
 TerrainStyle parseStyle(std::string_view value) {
@@ -151,7 +157,13 @@ Options parseOptions(int argc, char** argv) {
                 options.rasters.back().offsetMeters = number(
                     value(), arg, -harbor::maxElevationOffsetMeters, harbor::maxElevationOffsetMeters);
             } else if (arg == "--exaggeration") {
-                options.exaggeration = number(value(), arg, 1.0f, 25.0f);
+                const float scale = number(value(), arg, minDepthExaggeration, maxExaggeration);
+                options.depthExaggeration = scale;
+                options.landExaggeration = scale;
+            } else if (arg == "--depth-exaggeration") {
+                options.depthExaggeration = number(value(), arg, minDepthExaggeration, maxExaggeration);
+            } else if (arg == "--land-exaggeration") {
+                options.landExaggeration = number(value(), arg, minLandExaggeration, maxExaggeration);
             } else if (arg == "--style") {
                 options.style = parseStyle(value());
             } else if (arg == "--frames") {
@@ -244,7 +256,8 @@ public:
 
 struct Input {
     Camera& camera;
-    float& exaggeration;
+    float depthExaggeration;
+    float landExaggeration;
     TerrainStyle style;
     std::optional<std::pair<double, double>> cursor;
 };
@@ -273,8 +286,18 @@ void keyPressed(GLFWwindow* window, int key, int, int action, int) {
             input.style = nextStyle(input.style);
             input.camera.setUnderwater(input.style == TerrainStyle::underwater);
             break;
-        case GLFW_KEY_MINUS: input.exaggeration = std::max(1.0f, input.exaggeration - 1.0f); break;
-        case GLFW_KEY_EQUAL: input.exaggeration = std::min(25.0f, input.exaggeration + 1.0f); break;
+        case GLFW_KEY_MINUS:
+            input.depthExaggeration = std::max(minDepthExaggeration, input.depthExaggeration - 1.0f);
+            break;
+        case GLFW_KEY_EQUAL:
+            input.depthExaggeration = std::min(maxExaggeration, input.depthExaggeration + 1.0f);
+            break;
+        case GLFW_KEY_LEFT_BRACKET:
+            input.landExaggeration = std::max(minLandExaggeration, input.landExaggeration - 0.25f);
+            break;
+        case GLFW_KEY_RIGHT_BRACKET:
+            input.landExaggeration = std::min(maxExaggeration, input.landExaggeration + 0.25f);
+            break;
         default: break;
     }
 }
@@ -293,7 +316,7 @@ void cursorMoved(GLFWwindow* window, double x, double y) {
     input.cursor.emplace(x, y);
 }
 
-void pollMovement(GLFWwindow* window, Camera& camera, float dt, float exaggeration) {
+void pollMovement(GLFWwindow* window, Camera& camera, float dt, float depthExaggeration) {
     const auto pressed = [window](int key) { return glfwGetKey(window, key) == GLFW_PRESS; };
     const auto axis = [&](int positive, int negative) {
         return static_cast<float>(pressed(positive)) - static_cast<float>(pressed(negative));
@@ -308,7 +331,7 @@ void pollMovement(GLFWwindow* window, Camera& camera, float dt, float exaggerati
     const float vertical = axis(GLFW_KEY_E, GLFW_KEY_Q);
     if (forward != 0 || side != 0 || vertical != 0) {
         const auto boost = pressed(GLFW_KEY_LEFT_SHIFT) || pressed(GLFW_KEY_RIGHT_SHIFT);
-        camera.move(forward, side, vertical, boost ? 3.0f : 1.0f, dt, exaggeration);
+        camera.move(forward, side, vertical, boost ? 3.0f : 1.0f, dt, depthExaggeration);
     }
 }
 
@@ -316,7 +339,7 @@ void runViewer(const Options& options, const Mesh& mesh) {
     const GlfwSession glfw;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     const std::string title = "Harbor Flyover | NOAA ENC " + options.cell.stem().string() +
-                              " | Interpolated terrain | WASD fly, right drag look, V style";
+                              " | WASD fly, V style, -/= depth, [/] land";
     std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window{
         glfwCreateWindow(1280, 800, title.c_str(), nullptr, nullptr), glfwDestroyWindow
     };
@@ -326,8 +349,7 @@ void runViewer(const Options& options, const Mesh& mesh) {
 
     Camera camera(mesh);
     camera.setUnderwater(options.style == TerrainStyle::underwater);
-    float exaggeration = options.exaggeration;
-    Input input{camera, exaggeration, options.style, {}};
+    Input input{camera, options.depthExaggeration, options.landExaggeration, options.style, {}};
     glfwSetWindowUserPointer(window.get(), &input);
     glfwSetKeyCallback(window.get(), keyPressed);
     glfwSetCursorPosCallback(window.get(), cursorMoved);
@@ -356,10 +378,11 @@ void runViewer(const Options& options, const Mesh& mesh) {
         const auto now = Clock::now();
         const auto dt = std::min(std::chrono::duration<float>(now - lastFrame).count(), 0.1f);
         lastFrame = now;
-        pollMovement(window.get(), camera, dt, exaggeration);
+        pollMovement(window.get(), camera, dt, input.depthExaggeration);
         camera.advance(dt);
         const float aspect = static_cast<float>(width) / static_cast<float>(height);
-        const bool submitted = renderer.draw(camera.frame(aspect, exaggeration, input.style));
+        const bool submitted = renderer.draw(
+            camera.frame(aspect, input.depthExaggeration, input.landExaggeration, input.style));
         if (submitted && options.frames > 0 && ++frames == options.frames) {
             std::cout << "Submitted " << frames << " Vulkan frames\n";
             break;

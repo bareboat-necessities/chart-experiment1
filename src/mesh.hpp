@@ -6,7 +6,15 @@
 namespace harbor {
 
 // Codes shared with terrain.frag and stored in the mesh cache.
-enum class VertexMaterial { water, land, depthFeature, elevationFeature, clearanceFeature };
+enum class VertexMaterial {
+    water = 0,
+    land = 1,
+    depthFeature = 2,
+    elevationFeature = 3,
+    clearanceFeature = 4,
+    unknownDepthFeature = 5,
+    depthLimitFeature = 6
+};
 
 constexpr float materialCode(VertexMaterial material) {
     return static_cast<float>(material);

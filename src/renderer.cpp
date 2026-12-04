@@ -35,9 +35,10 @@ constexpr std::array underwaterHaze{0.019F, 0.100F, 0.133F};
 
 static_assert(offsetof(Vertex, nx) == 12 && offsetof(Vertex, material) == 24);
 static_assert(sizeof(Vertex) == 28);
-static_assert(offsetof(Frame, eye) == 64 && offsetof(Frame, exaggeration) == 76);
+static_assert(offsetof(Frame, eye) == 64 && offsetof(Frame, depthExaggeration) == 76);
 static_assert(offsetof(Frame, fogDistance) == 80 && offsetof(Frame, depthRange) == 84);
-static_assert(offsetof(Frame, style) == 88 && sizeof(Frame) == 92);
+static_assert(offsetof(Frame, style) == 88 && offsetof(Frame, landExaggeration) == 92);
+static_assert(sizeof(Frame) == 96);
 
 template<class T>
 T vkInfo(VkStructureType type) {

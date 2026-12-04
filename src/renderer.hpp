@@ -16,10 +16,11 @@ enum class TerrainStyle : std::uint32_t { depth = 0, relief = 1, contours = 2, u
 struct Frame {
     std::array<float, 16> viewProjection{};
     std::array<float, 3> eye{};
-    float exaggeration{3.0F};
+    float depthExaggeration{12.0F};
     float fogDistance{5000.0F};
     float depthRange{40.0F};
     TerrainStyle style{TerrainStyle::depth};
+    float landExaggeration{1.0F};
 };
 
 class Renderer {

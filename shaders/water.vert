@@ -3,10 +3,11 @@
 layout(push_constant) uniform Frame {
     mat4 viewProjection;
     vec3 eye;
-    float exaggeration;
+    float depthExaggeration;
     float fogDistance;
     float depthRange;
     uint style;
+    float landExaggeration;
 } frame;
 
 layout(location = 0) out vec3 worldPosition;

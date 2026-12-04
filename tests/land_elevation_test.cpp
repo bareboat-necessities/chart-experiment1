@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "enc_land_sources.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,18 @@
 #include <ogrsf_frmts.h>
 
 namespace {
+
+static_assert(harbor::isNaturalLandElevation("LNDELV"));
+static_assert(harbor::isNaturalLandElevation("COALNE"));
+static_assert(harbor::isNaturalLandElevation("VEGATN"));
+static_assert(harbor::isNaturalLandElevation("SLOTOP", 6.0));
+static_assert(!harbor::isNaturalLandElevation("SLOTOP", 1.0));
+static_assert(!harbor::isNaturalLandElevation("SLOTOP", 2.0));
+static_assert(!harbor::isNaturalLandElevation("SLOTOP"));
+static_assert(!harbor::isNaturalLandElevation("BUISGL"));
+static_assert(!harbor::isNaturalLandElevation("LNDMRK"));
+static_assert(!harbor::isNaturalLandElevation("SLCONS"));
+static_assert(!harbor::isNaturalLandElevation("CTRPNT"));
 
 using Dataset = std::unique_ptr<GDALDataset, decltype(&GDALClose)>;
 using Feature = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>;

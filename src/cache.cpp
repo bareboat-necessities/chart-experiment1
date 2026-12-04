@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 // Bump this when either the encoding or terrain generation changes. The tag is
 // also included in the fingerprint so differently versioned viewers can coexist.
-constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '4'};
+constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '5'};
 constexpr std::size_t fingerprintLength = 16;
 constexpr std::size_t vertexCountOffset = formatTag.size() + fingerprintLength;
 constexpr std::size_t indexCountOffset = vertexCountOffset + sizeof(std::uint32_t);
@@ -145,7 +145,9 @@ bool validMesh(const Mesh& mesh) {
                 (isTerrainMaterial(v.material) ||
                  v.material == materialCode(VertexMaterial::depthFeature) ||
                  v.material == materialCode(VertexMaterial::elevationFeature) ||
-                 v.material == materialCode(VertexMaterial::clearanceFeature));
+                 v.material == materialCode(VertexMaterial::clearanceFeature) ||
+                 v.material == materialCode(VertexMaterial::unknownDepthFeature) ||
+                 v.material == materialCode(VertexMaterial::depthLimitFeature));
         }) &&
         std::ranges::all_of(mesh.indices, [&mesh](std::uint32_t index) {
             return index < mesh.vertices.size();

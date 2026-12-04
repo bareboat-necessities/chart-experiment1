@@ -19,9 +19,9 @@ public:
     void togglePause();
     void look(float yawChange, float pitchChange);
     void move(float forward, float side, float vertical, float speedFactor, float seconds,
-              float exaggeration);
+              float depthExaggeration);
     void advance(float seconds);
-    Frame frame(float aspect, float exaggeration, TerrainStyle style) const;
+    Frame frame(float aspect, float depthExaggeration, float landExaggeration, TerrainStyle style) const;
 
 private:
     void positionTourCamera();

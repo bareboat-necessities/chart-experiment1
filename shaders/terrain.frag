@@ -3,10 +3,11 @@
 layout(push_constant) uniform Frame {
     mat4 viewProjection;
     vec3 eye;
-    float exaggeration;
+    float depthExaggeration;
     float fogDistance;
     float depthRange;
     uint style;
+    float landExaggeration;
 } frame;
 
 layout(constant_id = 0) const uint srgbAttachment = 1;
@@ -24,6 +25,8 @@ const uint underwaterStyle = 3;
 const float landMaterial = 1.0;
 const float depthFeatureMaterial = 2.0;
 const float elevationFeatureMaterial = 3.0;
+const float unknownDepthFeatureMaterial = 5.0;
+const float depthLimitFeatureMaterial = 6.0;
 // Linear values matching the renderer's sRGB clear color.
 const vec3 background = vec3(0.004401, 0.008682, 0.016133);
 const vec3 underwaterHaze = vec3(0.019, 0.100, 0.133);
@@ -66,6 +69,10 @@ void main() {
             albedo = vec3(0.98, 0.26, 0.05);
         } else if (sourceMaterial == elevationFeatureMaterial) {
             albedo = vec3(0.76, 0.35, 0.94);
+        } else if (sourceMaterial == unknownDepthFeatureMaterial) {
+            albedo = vec3(0.98, 0.035, 0.055);
+        } else if (sourceMaterial == depthLimitFeatureMaterial) {
+            albedo = vec3(0.21, 0.38, 0.98);
         } else {
             albedo = vec3(0.15, 0.83, 0.95);
         }

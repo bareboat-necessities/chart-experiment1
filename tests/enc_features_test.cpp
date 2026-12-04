@@ -1,11 +1,14 @@
 #include "enc_features.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -82,6 +85,48 @@ void populate(GDALDataset& dataset, OGRSpatialReference& srs) {
     addPoint(wrecks, 1100.0, 200.0, {{"VALSOU", -2.25}});
     addPoint(wrecks, 1200.0, 200.0, {{"VALSOU", 30.0}}, "2");
     addPoint(wrecks, 1300.0, 200.0, {{"VALSOU", 31.0}}, "5");
+    addPoint(wrecks, 1400.0, 200.0, {{"VALSOU", 32.0}}, "6");
+    addPoint(wrecks, 1500.0, 200.0, {{"VALSOU", 33.0}}, "7");
+    addPoint(wrecks, 1600.0, 200.0, {});
+    addPoint(wrecks, 2100.0, 200.0, {{"VALSOU", 34.0}}, "3");
+    addPoint(wrecks, 2200.0, 200.0, {{"VALSOU", 35.0}}, "4");
+    addPoint(wrecks, 2300.0, 200.0, {{"VALSOU", 36.0}}, "8");
+    addPoint(wrecks, 2400.0, 200.0, {{"VALSOU", 37.0}}, "9");
+
+    auto& rocks = createLayer(dataset, srs, "UWTROC", wkbPoint,
+                              {{"VALSOU", OFTReal}, {"WATLEV", OFTInteger}});
+    addPoint(rocks, 1700.0, 200.0, {{"VALSOU", -1.75}, {"WATLEV", 4.0}});
+    addPoint(rocks, 1800.0, 200.0, {{"WATLEV", 3.0}});
+
+    auto& obstructions = createLayer(dataset, srs, "OBSTRN", wkbUnknown,
+                                     {{"VALSOU", OFTReal}, {"WATLEV", OFTInteger}});
+    addPoint(obstructions, 1900.0, 200.0, {{"VALSOU", 1.25}});
+    OGRLinearRing hazardRing;
+    hazardRing.addPoint(1980.0, 180.0);
+    hazardRing.addPoint(2020.0, 180.0);
+    hazardRing.addPoint(2020.0, 220.0);
+    hazardRing.addPoint(1980.0, 220.0);
+    hazardRing.closeRings();
+    OGRPolygon hazardArea;
+    require(hazardArea.addRing(&hazardRing) == OGRERR_NONE, "Cannot build obstruction area");
+    addFeature(obstructions, &hazardArea, {{"WATLEV", 3.0}});
+
+    auto& pipelines = createLayer(dataset, srs, "PIPSOL", wkbLineString,
+                                    {{"DRVAL1", OFTReal}, {"WATLEV", OFTInteger}, {"BURDEP", OFTReal}});
+    constexpr double pipeNorth = 320.0;
+    const auto pipe = [&](double x, NumericFields fields) {
+        OGRLineString trace;
+        trace.addPoint(x - 45.0, pipeNorth);
+        trace.addPoint(x + 45.0, pipeNorth);
+        addFeature(pipelines, &trace, fields);
+    };
+    pipe(1100.0, {{"WATLEV", 3.0}, {"DRVAL1", 14.0}});
+    pipe(1300.0, {{"WATLEV", 3.0}, {"BURDEP", 2.0}});
+    pipe(1500.0, {{"WATLEV", 2.0}});
+
+    auto& pylons = createLayer(dataset, srs, "PYLONS", wkbPoint, {});
+    addPoint(pylons, 1750.0, 110.0, {}); // Inside the fixture's DEPARE polygon below.
+    addPoint(pylons, 1850.0, 110.0, {}); // Outside any wet area.
 
     auto& structures = createLayer(dataset, srs, "LNDMRK", wkbPoint,
                                     {{"ELEVAT", OFTReal}, {"VERLEN", OFTReal}, {"HEIGHT", OFTReal},
@@ -111,45 +156,73 @@ void populate(GDALDataset& dataset, OGRSpatialReference& srs) {
     auto& berth = createLayer(dataset, srs, "BERTHS", wkbPoint, {{"DRVAL1", OFTReal}});
     addPoint(berth, 1950.0, 430.0, {{"DRVAL1", 6.0}});
 
+    auto& fairway = createLayer(dataset, srs, "FAIRWY", wkbLineString,
+                                {{"DRVAL1", OFTReal}, {"DRVAL2", OFTReal}});
+    OGRLineString fairwayLine;
+    fairwayLine.addPoint(2050.0, 430.0);
+    fairwayLine.addPoint(2250.0, 430.0);
+    addFeature(fairway, &fairwayLine, {{"DRVAL1", 8.0}, {"DRVAL2", 13.0}});
+
     auto& areas = createLayer(dataset, srs, "DEPARE", wkbPolygon, {{"DRVAL1", OFTReal}});
     addFeature(areas, &polygon, {{"DRVAL1", 12.0}});
 }
 
-struct Marker {
-    float x, y, z, material;
-};
-
-std::vector<Marker> markerCenters(const harbor::Mesh& mesh) {
-    constexpr std::size_t verticesPerMarker = 6;
-    constexpr std::size_t indicesPerMarker = 24;
-    const auto count = mesh.vertices.size() / verticesPerMarker;
-    require(count * verticesPerMarker == mesh.vertices.size() &&
-                count * indicesPerMarker == mesh.indices.size(), "Unexpected marker mesh topology");
-
-    std::vector<Marker> markers;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto first = index * verticesPerMarker;
-        const auto& top = mesh.vertices[first];
-        const auto& bottom = mesh.vertices[first + 5];
-        markers.push_back({top.x, (top.y + bottom.y) * 0.5F, top.z, top.material});
-        for (std::size_t i = index * indicesPerMarker; i < (index + 1) * indicesPerMarker; ++i) {
-            require(mesh.indices[i] >= first && mesh.indices[i] < first + verticesPerMarker,
-                    "An ENC marker index refers to a different symbol");
-            require(mesh.vertices[mesh.indices[i]].material == top.material,
-                    "An ENC marker uses multiple materials");
-        }
+void checkMarkers(const harbor::Mesh& mesh) {
+    require(!mesh.vertices.empty() && !mesh.indices.empty() && mesh.indices.size() % 3 == 0,
+            "Unexpected marker mesh topology");
+    std::vector<bool> drawn(mesh.vertices.size());
+    for (const auto index : mesh.indices) {
+        require(index < mesh.vertices.size(), "An ENC marker index is out of bounds");
+        drawn[index] = true;
     }
-    return markers;
+    require(std::ranges::all_of(drawn, [](bool used) { return used; }),
+            "An ENC marker vertex is never drawn");
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto material = mesh.vertices[mesh.indices[i]].material;
+        require(mesh.vertices[mesh.indices[i + 1]].material == material &&
+                    mesh.vertices[mesh.indices[i + 2]].material == material,
+                "An ENC marker triangle uses multiple materials");
+    }
 }
 
-void expectMarker(const std::vector<Marker>& markers, float x, float y, float z,
-                  harbor::VertexMaterial material, const char* message) {
-    require(std::ranges::any_of(markers, [&](const Marker& marker) {
-        constexpr float tolerance = 0.001F;
-        return marker.material == harbor::materialCode(material) &&
-            std::abs(marker.x - x) < tolerance && std::abs(marker.y - y) < tolerance &&
-            std::abs(marker.z - z) < tolerance;
-    }), message);
+bool markerAt(const harbor::Mesh& mesh, float x, float y, float z, harbor::VertexMaterial material) {
+    // The test locations isolate symbols from one another, even when they share
+    // the same horizontal coordinate. Check the symbol bounds without assuming
+    // a common vertex layout for diamonds and unknown-depth crosses.
+    constexpr float horizontalRadius = 20.0F;
+    constexpr float verticalRadius = 2.0F;
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    std::array<float, 3> minimum{inf, inf, inf};
+    std::array<float, 3> maximum{-inf, -inf, -inf};
+    for (const auto& vertex : mesh.vertices) {
+        if (vertex.material != harbor::materialCode(material) ||
+            std::abs(vertex.x - x) > horizontalRadius || std::abs(vertex.z - z) > horizontalRadius ||
+            std::abs(vertex.y - y) > verticalRadius) {
+            continue;
+        }
+        const std::array coordinates{vertex.x, vertex.y, vertex.z};
+        for (std::size_t axis = 0; axis < coordinates.size(); ++axis) {
+            minimum[axis] = std::min(minimum[axis], coordinates[axis]);
+            maximum[axis] = std::max(maximum[axis], coordinates[axis]);
+        }
+    }
+    constexpr float tolerance = 0.001F;
+    return std::isfinite(minimum[0]) &&
+        std::abs(std::midpoint(minimum[0], maximum[0]) - x) < tolerance &&
+        std::abs(std::midpoint(minimum[1], maximum[1]) - y) < tolerance &&
+        std::abs(std::midpoint(minimum[2], maximum[2]) - z) < tolerance;
+}
+
+void expectMarker(const harbor::Mesh& mesh, float x, float y, float z, harbor::VertexMaterial material,
+                  const char* message) {
+    require(markerAt(mesh, x, y, z, material), message);
+}
+
+bool hasSymbolAtLocation(const harbor::Mesh& mesh, float x, float z, harbor::VertexMaterial material) {
+    return std::ranges::any_of(mesh.vertices, [&](const auto& vertex) {
+        return vertex.material == harbor::materialCode(material) &&
+            std::abs(vertex.x - x) < 20.0F && std::abs(vertex.z - z) < 20.0F;
+    });
 }
 
 } // namespace
@@ -171,30 +244,83 @@ int main() {
 
         harbor::Mesh mesh;
         harbor::appendChartFeatures(*fixture, *identity, mesh, 12.0, 1.5);
-        const auto markers = markerCenters(mesh);
-        require(markers.size() == 11, "Unexpected number of distinct ENC feature markers");
+        checkMarkers(mesh);
 
         using harbor::VertexMaterial;
-        expectMarker(markers, 1000.0F, -5.75F, -200.0F, VertexMaterial::depthFeature,
+        expectMarker(mesh, 1000.0F, -5.75F, -200.0F, VertexMaterial::depthFeature,
                      "VALSOU must be negative elevation and independent of land offset");
-        expectMarker(markers, 1100.0F, 2.25F, -200.0F, VertexMaterial::depthFeature,
+        expectMarker(mesh, 1100.0F, 2.25F, -200.0F, VertexMaterial::depthFeature,
                      "Negative VALSOU must place a drying object above datum");
-        expectMarker(markers, 1950.0F, -6.0F, -430.0F, VertexMaterial::depthFeature,
-                     "Charted berth minimum depth should remain a feature marker");
-        expectMarker(markers, 1500.0F, 14.25F, -110.0F, VertexMaterial::elevationFeature,
+        expectMarker(mesh, 1700.0F, 1.75F, -200.0F, VertexMaterial::depthFeature,
+                     "A rock must retain its charted signed depth");
+        expectMarker(mesh, 1900.0F, -1.25F, -200.0F, VertexMaterial::depthFeature,
+                     "A contact obstruction must retain its charted depth");
+        expectMarker(mesh, 1400.0F, -32.0F, -200.0F, VertexMaterial::depthFeature,
+                     "QUASOU 6 identifies a known least depth");
+        for (const float x : {1200.0F, 1300.0F, 1500.0F, 1600.0F, 1800.0F, 2100.0F, 2200.0F, 2300.0F, 2400.0F}) {
+            expectMarker(mesh, x, 0.0F, -200.0F, VertexMaterial::unknownDepthFeature,
+                         "A wreck or rock without a reliable least depth must have a distinct location symbol");
+            require(!hasSymbolAtLocation(mesh, x, -200.0F, VertexMaterial::depthFeature),
+                    "A wreck or rock without a reliable least depth became a measured contact");
+        }
+        require(!hasSymbolAtLocation(mesh, 1400.0F, -200.0F, VertexMaterial::unknownDepthFeature),
+                "A wreck with known least depth received an unknown-depth symbol");
+        require(std::ranges::any_of(mesh.vertices, [](const auto& vertex) {
+            return vertex.material == harbor::materialCode(VertexMaterial::unknownDepthFeature) &&
+                vertex.x >= 1980.0F && vertex.x <= 2020.0F &&
+                vertex.z >= -220.0F && vertex.z <= -180.0F;
+        }), "An obstruction area without depth must retain its hazard location");
+        expectMarker(mesh, 1500.0F, -33.0F, -200.0F, VertexMaterial::depthLimitFeature,
+                     "QUASOU 7 must retain the known safe clearance as a depth limit");
+        expectMarker(mesh, 2100.0F, -34.0F, -200.0F, VertexMaterial::depthLimitFeature,
+                     "A doubtful wreck depth must remain a reference value");
+        expectMarker(mesh, 2200.0F, -35.0F, -200.0F, VertexMaterial::depthLimitFeature,
+                     "An unreliable wreck depth must remain a reference value");
+        expectMarker(mesh, 2300.0F, -36.0F, -200.0F, VertexMaterial::depthLimitFeature,
+                     "A reported, unconfirmed wreck depth must remain a reference value");
+        expectMarker(mesh, 2400.0F, -37.0F, -200.0F, VertexMaterial::depthLimitFeature,
+                     "A wreck depth reported without survey must remain a reference value");
+        require(hasSymbolAtLocation(mesh, 1100.0F, -320.0F, VertexMaterial::unknownDepthFeature),
+                "A submerged pipeline needs a depth-unknown symbol when only its depth limit is charted");
+        expectMarker(mesh, 1100.0F, -14.0F, -320.0F, VertexMaterial::depthLimitFeature,
+                     "A pipeline depth limit must retain its charted value");
+        for (const float x : {1300.0F, 1500.0F}) {
+            require(!hasSymbolAtLocation(mesh, x, -320.0F, VertexMaterial::unknownDepthFeature),
+                    "A buried or dry pipeline became an unknown-depth hazard");
+        }
+        expectMarker(mesh, 1750.0F, 0.0F, -110.0F, VertexMaterial::unknownDepthFeature,
+                     "A pylon in a depth area must retain its location as a contact hazard");
+        require(!hasSymbolAtLocation(mesh, 1850.0F, -110.0F, VertexMaterial::unknownDepthFeature),
+                "A pylon outside a depth area became a contact hazard without wet evidence");
+        expectMarker(mesh, 1950.0F, -6.0F, -430.0F, VertexMaterial::depthLimitFeature,
+                     "Charted berth minimum depth is a limit");
+        expectMarker(mesh, 2150.0F, -8.0F, -430.0F, VertexMaterial::depthLimitFeature,
+                     "Charted fairway minimum depth is a limit");
+        expectMarker(mesh, 2150.0F, -13.0F, -430.0F, VertexMaterial::depthLimitFeature,
+                     "Charted fairway maximum depth is a limit");
+        require(!hasSymbolAtLocation(mesh, 2150.0F, -430.0F, VertexMaterial::depthFeature) &&
+                    !hasSymbolAtLocation(mesh, 2150.0F, -430.0F, VertexMaterial::unknownDepthFeature),
+                "Fairway dimensions became physical hazards");
+        expectMarker(mesh, 1500.0F, 14.25F, -110.0F, VertexMaterial::elevationFeature,
                      "HEIGHT is already absolute and takes priority over VERLEN");
-        expectMarker(markers, 1600.0F, 13.5F, -110.0F, VertexMaterial::elevationFeature,
+        require(!markerAt(mesh, 1500.0F, 104.5F, -110.0F, VertexMaterial::elevationFeature),
+                "A redundant VERLEN value superseded absolute HEIGHT");
+        expectMarker(mesh, 1600.0F, 13.5F, -110.0F, VertexMaterial::elevationFeature,
                      "VERLEN needs a charted ELEVAT base");
-        expectMarker(markers, 1750.0F, 8.0F, -110.0F, VertexMaterial::elevationFeature,
+        require(!hasSymbolAtLocation(mesh, 1700.0F, -110.0F, VertexMaterial::elevationFeature),
+                "A charted height above an unknown base became absolute elevation");
+        expectMarker(mesh, 1750.0F, 8.0F, -110.0F, VertexMaterial::elevationFeature,
                      "M_VDAT must prevent applying the cell's default height offset");
-        expectMarker(markers, 1800.0F, 9.0F, -110.0F, VertexMaterial::elevationFeature,
+        expectMarker(mesh, 1800.0F, 9.0F, -110.0F, VertexMaterial::elevationFeature,
                      "Explicit VERDAT must prevent applying the cell's default height offset");
-        expectMarker(markers, 1600.0F, 2.1F, -450.0F, VertexMaterial::elevationFeature,
+        expectMarker(mesh, 1600.0F, 2.1F, -450.0F, VertexMaterial::elevationFeature,
                      "Land spot elevation should be shown even without a land mesh");
         for (const auto clearance : {15.0F, 20.0F, 44.0F}) {
-            expectMarker(markers, 2200.0F, clearance, -500.0F, VertexMaterial::clearanceFeature,
+            expectMarker(mesh, 2200.0F, clearance, -500.0F, VertexMaterial::clearanceFeature,
                          "Bridge clearances belong at the line midpoint and in their declared datum");
         }
+        require(!markerAt(mesh, 2200.0F, 12.0F, -500.0F, VertexMaterial::clearanceFeature),
+                "Tunnel headroom became overhead navigation clearance");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

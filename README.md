@@ -3,7 +3,8 @@
 A C++20 Linux viewer that turns one NOAA S-57 Electronic Navigational Chart
 (ENC) into a 3D seafloor. The demo covers President Roads and Boston Inner
 Harbor using NOAA cell [US5BOSCD](https://www.charts.noaa.gov/ENCs/US5BOSCD.zip).
-The viewer starts on a looping flyover. Take over with the keyboard and mouse.
+The viewer starts on a submerged flyover with the water surface overhead.
+Take over with the keyboard and mouse, or switch to a view from above.
 
 ## Build and run
 
@@ -28,10 +29,12 @@ updates beside it. GDAL applies those updates when reading the cell.
 
 ```sh
 ./build/harbor-flyover --grid-m 20 --exaggeration 4 /path/to/cell.000
+./build/harbor-flyover --style relief
 ./build/harbor-flyover --prepare
 ```
 
-The default grid spacing is 12 m and the viewer starts at 5× vertical relief.
+The default grid spacing is 12 m and the viewer starts at 8× vertical relief.
+Use `--exaggeration 1` for true vertical scale.
 Increase `--grid-m` for larger cells or a smaller mesh. The regular grid is
 limited to 750,000 sample sites. `--prepare` builds or verifies the cache
 without opening a window. `--help` lists all options.
@@ -45,6 +48,7 @@ without opening a window. `--help` lists all options.
 | T | Toggle automatic flyover |
 | Space | Pause or resume the flyover |
 | Home | Restart the flyover |
+| V | Cycle underwater, shaded depth, monochrome relief, and shaded depth with contours |
 | − / = | Decrease or increase vertical relief |
 | Esc | Quit |
 
@@ -56,8 +60,12 @@ The terrain builder uses charted soundings (`SOUNDG`) and depth contours
 (`DEPARE` and `DRGARE`). Land polygons and chart coverage define the domain.
 A spatial index limits interpolation to nearby soundings and contour samples.
 The grid masks block samples across land or uncharted areas and constrain
-estimates to charted depth bands. Land is a flat reference surface and the
-shader shows depth by colour, lighting, and contour lines.
+estimates to charted depth bands. Land is a flat reference surface.
+The shader lights the terrain normals from a low angle. Depth tinting and
+contours are optional, so the monochrome mode isolates the shape of the seafloor.
+Underwater mode adds a waterline at chart datum and softens distant terrain
+with water haze. The automatic path follows a short submerged stretch selected
+from the same terrain mesh.
 
 The cache stores validated vertices, normals, materials, and triangle indices
 in a versioned binary file under

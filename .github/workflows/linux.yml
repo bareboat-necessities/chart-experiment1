@@ -39,8 +39,11 @@ jobs:
           export VK_DRIVER_FILES
           VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          timeout 45s xvfb-run -a build/harbor-flyover --validation --frames 6 2>&1 | tee vulkan.log
-          grep -q '^Submitted 6 Vulkan frames' vulkan.log
-          if grep -Eq 'Validation Error|VUID-' vulkan.log; then
-            exit 1
-          fi
+          for style in underwater depth relief contours; do
+            log="vulkan-$style.log"
+            timeout 45s xvfb-run -a build/harbor-flyover --style "$style" --validation --frames 6 2>&1 | tee "$log"
+            grep -q '^Submitted 6 Vulkan frames' "$log"
+            if grep -Eq 'Validation Error|VUID-' "$log"; then
+              exit 1
+            fi
+          done

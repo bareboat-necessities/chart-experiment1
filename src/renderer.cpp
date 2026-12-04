@@ -3,6 +3,8 @@
 #include "mesh.hpp"
 #include "terrain_frag_spv.hpp"
 #include "terrain_vert_spv.hpp"
+#include "water_frag_spv.hpp"
+#include "water_vert_spv.hpp"
 
 #include <vulkan/vulkan.h>
 #define GLFW_INCLUDE_NONE
@@ -28,12 +30,14 @@ namespace {
 constexpr std::uint64_t noTimeout = std::numeric_limits<std::uint64_t>::max();
 constexpr std::uint32_t variableExtent = std::numeric_limits<std::uint32_t>::max();
 constexpr std::size_t framesInFlight = 2;
+// Match the linear RGB haze in terrain.frag and water.frag.
+constexpr std::array underwaterHaze{0.019F, 0.100F, 0.133F};
 
 static_assert(offsetof(Vertex, nx) == 12 && offsetof(Vertex, material) == 24);
 static_assert(sizeof(Vertex) == 28);
 static_assert(offsetof(Frame, eye) == 64 && offsetof(Frame, exaggeration) == 76);
 static_assert(offsetof(Frame, fogDistance) == 80 && offsetof(Frame, depthRange) == 84);
-static_assert(sizeof(Frame) == 88);
+static_assert(offsetof(Frame, style) == 88 && sizeof(Frame) == 92);
 
 template<class T>
 T vkInfo(VkStructureType type) {
@@ -141,6 +145,11 @@ float srgbToLinear(float channel) {
                                : std::pow((channel + 0.055F) / 1.055F, 2.4F);
 }
 
+float linearToSrgb(float channel) {
+    return channel <= 0.0031308F ? 12.92F * channel
+                                 : 1.055F * std::pow(channel, 1.0F / 2.4F) - 0.055F;
+}
+
 struct Buffer {
     explicit Buffer(VkDevice owner) : device(owner) {}
     Buffer(const Buffer&) = delete;
@@ -212,7 +221,7 @@ private:
     bool rebuildSwapchain(int framebufferWidth, int framebufferHeight);
     void destroySwapchain();
     void createRenderPass(VkFormat colorFormat);
-    void createPipeline();
+    VkPipeline createPipeline(bool water) const;
     void createTargets(std::span<const VkImage> images, VkFormat colorFormat);
     void createDepthImage(SwapchainImage& image) const;
     VkImageView createImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect) const;
@@ -244,7 +253,9 @@ private:
     VkRenderPass renderPass{};
     VkPipelineLayout pipelineLayout{};
     VkPipeline pipeline{};
+    VkPipeline waterPipeline{};
     VkClearValue clearColor{};
+    VkClearValue underwaterClearColor{};
     bool srgbAttachment{};
     int width{};
     int height{};
@@ -526,10 +537,12 @@ bool Renderer::Impl::rebuildSwapchain(int framebufferWidth, int framebufferHeigh
     clearColor.color.float32[1] = 0.091F;
     clearColor.color.float32[2] = 0.134F;
     clearColor.color.float32[3] = 1.0F;
-    if (srgbAttachment) {
-        for (std::size_t i = 0; i < 3; ++i) {
+    underwaterClearColor.color.float32[3] = 1.0F;
+    for (std::size_t i = 0; i < underwaterHaze.size(); ++i) {
+        if (srgbAttachment) {
             clearColor.color.float32[i] = srgbToLinear(clearColor.color.float32[i]);
         }
+        underwaterClearColor.color.float32[i] = srgbAttachment ? underwaterHaze[i] : linearToSrgb(underwaterHaze[i]);
     }
 
     std::uint32_t imageCount = capabilities.minImageCount + 1;
@@ -565,7 +578,8 @@ bool Renderer::Impl::rebuildSwapchain(int framebufferWidth, int framebufferHeigh
     check(created, "Creating Vulkan swapchain");
 
     createRenderPass(format.format);
-    createPipeline();
+    pipeline = createPipeline(false);
+    waterPipeline = createPipeline(true);
     const auto images = enumerate<VkImage>([&](auto* count, VkImage* entries) {
         return vkGetSwapchainImagesKHR(device, swapchain, count, entries);
     }, "Listing Vulkan swapchain images");
@@ -587,9 +601,11 @@ void Renderer::Impl::destroySwapchain() {
         if (image.readyToPresent) vkDestroySemaphore(device, image.readyToPresent, nullptr);
     }
     targets.clear();
+    if (waterPipeline) vkDestroyPipeline(device, waterPipeline, nullptr);
     if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
     if (renderPass) vkDestroyRenderPass(device, renderPass, nullptr);
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
+    waterPipeline = VK_NULL_HANDLE;
     pipeline = VK_NULL_HANDLE;
     renderPass = VK_NULL_HANDLE;
     swapchain = VK_NULL_HANDLE;
@@ -644,9 +660,11 @@ void Renderer::Impl::createRenderPass(VkFormat colorFormat) {
     check(vkCreateRenderPass(device, &info, nullptr, &renderPass), "Creating Vulkan render pass");
 }
 
-void Renderer::Impl::createPipeline() {
-    const ShaderModule vertex(device, shaders::terrain_vert);
-    const ShaderModule fragment(device, shaders::terrain_frag);
+VkPipeline Renderer::Impl::createPipeline(bool water) const {
+    const ShaderModule vertex(device, water ? std::span<const std::uint32_t>(shaders::water_vert)
+                                             : std::span<const std::uint32_t>(shaders::terrain_vert));
+    const ShaderModule fragment(device, water ? std::span<const std::uint32_t>(shaders::water_frag)
+                                               : std::span<const std::uint32_t>(shaders::terrain_frag));
     const std::uint32_t srgb = srgbAttachment ? 1 : 0;
     const VkSpecializationMapEntry specializationEntry{0, 0, sizeof(srgb)};
     const VkSpecializationInfo specialization{1, &specializationEntry, sizeof(srgb), &srgb};
@@ -668,10 +686,12 @@ void Renderer::Impl::createPipeline() {
         {2, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, material)},
     }};
     auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-    input.vertexBindingDescriptionCount = 1;
-    input.pVertexBindingDescriptions = &binding;
-    input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
-    input.pVertexAttributeDescriptions = attributes.data();
+    if (!water) {
+        input.vertexBindingDescriptionCount = 1;
+        input.pVertexBindingDescriptions = &binding;
+        input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
+        input.pVertexAttributeDescriptions = attributes.data();
+    }
     auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -694,7 +714,7 @@ void Renderer::Impl::createPipeline() {
     auto depth = vkInfo<VkPipelineDepthStencilStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
     depth.depthTestEnable = VK_TRUE;
-    depth.depthWriteEnable = VK_TRUE;
+    depth.depthWriteEnable = water ? VK_FALSE : VK_TRUE;
     depth.depthCompareOp = VK_COMPARE_OP_LESS;
 
     VkPipelineColorBlendAttachmentState writeMask{};
@@ -723,8 +743,10 @@ void Renderer::Impl::createPipeline() {
     info.pDynamicState = &dynamic;
     info.layout = pipelineLayout;
     info.renderPass = renderPass;
-    check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
-          "Creating Vulkan terrain pipeline");
+    VkPipeline result{};
+    check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &result),
+          water ? "Creating Vulkan water pipeline" : "Creating Vulkan terrain pipeline");
+    return result;
 }
 
 void Renderer::Impl::createTargets(std::span<const VkImage> images, VkFormat colorFormat) {
@@ -791,7 +813,8 @@ void Renderer::Impl::record(VkCommandBuffer commands, VkFramebuffer framebuffer,
     check(vkBeginCommandBuffer(commands, &begin), "Beginning Vulkan frame");
 
     const VkRect2D area{{0, 0}, extent};
-    std::array<VkClearValue, 2> clear{clearColor, {}};
+    const bool underwater = frame.style == TerrainStyle::underwater;
+    std::array<VkClearValue, 2> clear{underwater ? underwaterClearColor : clearColor, {}};
     clear[1].depthStencil = {1.0F, 0};
     auto pass = vkInfo<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     pass.renderPass = renderPass;
@@ -811,6 +834,10 @@ void Renderer::Impl::record(VkCommandBuffer commands, VkFramebuffer framebuffer,
     vkCmdPushConstants(commands, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(Frame), &frame);
     vkCmdDrawIndexed(commands, indexCount, 1, 0, 0, 0);
+    if (underwater && frame.eye[1] < 0.0F) {
+        vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline);
+        vkCmdDraw(commands, 6, 1, 0, 0);
+    }
 
     vkCmdEndRenderPass(commands);
     check(vkEndCommandBuffer(commands), "Ending Vulkan frame");

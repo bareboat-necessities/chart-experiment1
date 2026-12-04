@@ -10,12 +10,13 @@ layout(push_constant) uniform Frame {
     float exaggeration;
     float fogDistance;
     float depthRange;
+    uint style;
 } frame;
 
 layout(location = 0) out vec3 worldPosition;
 layout(location = 1) out vec3 reliefNormal;
 layout(location = 2) out float depth;
-layout(location = 3) out float land;
+layout(location = 3) flat out float land;
 
 void main() {
     worldPosition = vec3(position.x, position.y * frame.exaggeration, position.z);

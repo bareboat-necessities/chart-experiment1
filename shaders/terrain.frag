@@ -6,6 +6,7 @@ layout(push_constant) uniform Frame {
     float exaggeration;
     float fogDistance;
     float depthRange;
+    uint style;
 } frame;
 
 layout(constant_id = 0) const uint srgbAttachment = 1;
@@ -13,24 +14,20 @@ layout(constant_id = 0) const uint srgbAttachment = 1;
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 reliefNormal;
 layout(location = 2) in float depth;
-layout(location = 3) in float land;
+layout(location = 3) flat in float land;
 layout(location = 0) out vec4 color;
 
-const vec3 background = vec3(0.055, 0.091, 0.134);
+const uint reliefStyle = 1;
+const uint contourStyle = 2;
+const uint underwaterStyle = 3;
+// Linear values matching the renderer's sRGB clear color.
+const vec3 background = vec3(0.004401, 0.008682, 0.016133);
+const vec3 underwaterHaze = vec3(0.019, 0.100, 0.133);
+const vec3 sunDirection = normalize(vec3(-0.86, 0.34, 0.38));
 
-vec3 srgbToLinear(vec3 value) {
-    return mix(value / 12.92, pow((value + 0.055) / 1.055, vec3(2.4)),
-               greaterThan(value, vec3(0.04045)));
-}
-
-vec3 bathymetryPalette(float t) {
-    const vec3 shoal = vec3(0.39, 0.82, 0.72);
-    const vec3 shelf = vec3(0.13, 0.58, 0.64);
-    const vec3 slope = vec3(0.13, 0.34, 0.52);
-    const vec3 basin = vec3(0.11, 0.18, 0.35);
-    if (t < 0.30) return mix(shoal, shelf, t / 0.30);
-    if (t < 0.68) return mix(shelf, slope, (t - 0.30) / 0.38);
-    return mix(slope, basin, (t - 0.68) / 0.32);
+vec3 linearToSrgb(vec3 value) {
+    return mix(12.92 * value, 1.055 * pow(value, vec3(1.0 / 2.4)) - 0.055,
+               greaterThan(value, vec3(0.0031308)));
 }
 
 float isoline(float value, float interval, float gradient) {
@@ -42,19 +39,51 @@ float isoline(float value, float interval, float gradient) {
     return (1.0 - smoothstep(0.25 * width, 1.25 * width, distanceToLine)) * contrast;
 }
 
+float caustic(vec2 point) {
+    // A small filtered highlight from the surface, independent of the terrain normals.
+    float bend = abs(fract(dot(point, vec2(0.026, -0.018))) - 0.5);
+    float phase = dot(point, vec2(0.057, 0.044)) + 1.1 * bend;
+    float width = fwidth(phase);
+    float streak = 1.0 - smoothstep(0.025, 0.18, abs(fract(phase) - 0.5));
+    return streak * (1.0 - smoothstep(0.13, 0.55, width));
+}
+
 void main() {
-    float gradient = fwidth(depth);
-    float depthFraction = clamp(depth / frame.depthRange, 0.0, 1.0);
-    vec3 water = bathymetryPalette(sqrt(depthFraction));
-    // Thin 2 m contours, with every fifth line emphasized.
-    water = mix(water, vec3(0.46, 0.79, 0.81), isoline(depth, 2.0, gradient) * 0.22);
-    water = mix(water, vec3(0.66, 0.88, 0.85), isoline(depth, 10.0, gradient) * 0.34);
-    vec3 dryLand = vec3(0.29, 0.29, 0.23);
-    vec3 pigment = mix(water, dryLand, smoothstep(0.10, 0.90, land));
-    float sun = max(0.0, dot(normalize(reliefNormal), normalize(vec3(-0.56, 0.67, -0.47))));
-    vec3 shaded = pigment * (0.72 + 0.35 * sun);
-    float air = smoothstep(frame.fogDistance * 0.38, frame.fogDistance,
-                           distance(frame.eye, worldPosition)) * 0.90;
-    vec3 result = clamp(mix(shaded, background, air), 0.0, 1.0);
-    color = vec4(srgbAttachment != 0 ? srgbToLinear(result) : result, 1.0);
+    bool underwater = frame.style == underwaterStyle;
+    vec3 albedo;
+    if (underwater) {
+        // Keep the material nearly uniform so lighting and perspective show shape.
+        albedo = mix(vec3(0.31, 0.37, 0.32), vec3(0.20, 0.24, 0.20), land);
+    } else if (frame.style == reliefStyle) {
+        albedo = vec3(mix(0.54, 0.48, land));
+    } else {
+        float depthFraction = sqrt(clamp(depth / frame.depthRange, 0.0, 1.0));
+        vec3 shallow = vec3(0.38, 0.58, 0.51);
+        vec3 deep = vec3(0.23, 0.36, 0.46);
+        vec3 seabed = mix(shallow, deep, depthFraction);
+        albedo = mix(seabed, vec3(0.54, 0.46, 0.34), land);
+    }
+    if (frame.style == contourStyle) {
+        float gradient = fwidth(depth);
+        float minor = 0.13 * isoline(depth, 2.0, gradient);
+        float major = 0.22 * isoline(depth, 10.0, gradient);
+        albedo *= 1.0 - (1.0 - land) * max(minor, major);
+    }
+
+    // Light from a low angle so slopes facing towards and away from it read distinctly.
+    // Evaluate lighting in linear RGB. The sRGB attachment encodes the result on write.
+    float direct = max(0.0, dot(normalize(reliefNormal), sunDirection));
+    vec3 shaded = albedo * (0.14 + 1.45 * direct);
+    if (underwater) {
+        float shallowLight = 1.0 - 0.55 * clamp(depth / frame.depthRange, 0.0, 1.0);
+        shaded *= 1.0 + 0.14 * (1.0 - land) * shallowLight * caustic(worldPosition.xz);
+    }
+    vec3 offset = frame.eye - worldPosition;
+    float distanceRatio = dot(offset, offset) / (frame.fogDistance * frame.fogDistance);
+    float transmission = max(0.0, 1.0 - 2.3 * distanceRatio);
+    float haze = underwater ? 1.0 - transmission * transmission
+                            : 0.88 * smoothstep(0.35, 1.0, distanceRatio);
+    vec3 fogColor = underwater ? underwaterHaze : background;
+    vec3 result = clamp(mix(shaded, fogColor, haze), 0.0, 1.0);
+    color = vec4(srgbAttachment != 0 ? result : linearToSrgb(result), 1.0);
 }

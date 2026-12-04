@@ -25,6 +25,7 @@ namespace {
 namespace fs = std::filesystem;
 using harbor::Camera;
 using harbor::Mesh;
+using harbor::TerrainStyle;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::string_view demoCell = "data/ENC_ROOT/US5BOSCD/US5BOSCD.000";
@@ -33,7 +34,8 @@ struct Options {
     fs::path cell{demoCell};
     fs::path cacheDirectory;
     double gridMeters{12.0};
-    float exaggeration{5.0f};
+    float exaggeration{8.0f};
+    TerrainStyle style{TerrainStyle::underwater};
     int frames{};
     bool cache{true};
     bool prepare{};
@@ -46,7 +48,8 @@ void printHelp() {
         "Usage: harbor-flyover [options] [ENC cell.000]\n"
         "Default cell: " << demoCell << " (get it with scripts/download-demo.sh)\n\n"
         "  --grid-m N           Terrain sample spacing in metres (2–500, default 12)\n"
-        "  --exaggeration N     Bathymetry height multiplier (1–25, default 5)\n"
+        "  --exaggeration N     Bathymetry height multiplier (1–25, default 8)\n"
+        "  --style STYLE        underwater, depth, relief, or contours (default underwater)\n"
         "  --prepare            Build or verify the mesh cache without opening a window\n"
         "  --cache-dir PATH     Override the XDG cache directory\n"
         "  --no-cache           Build without reading or writing the cache\n"
@@ -54,7 +57,24 @@ void printHelp() {
         "  --validation         Enable the Khronos Vulkan validation layer\n"
         "  -h, --help           Show this help\n\n"
         "WASD fly  |  Q/E down/up  |  Shift boost  |  Right drag or arrows look\n"
-        "T tour  |  Space pause tour  |  Home restart tour  |  -/= relief  |  Esc quit\n";
+        "T tour  |  Space pause tour  |  Home restart tour  |  V style  |  -/= relief  |  Esc quit\n";
+}
+
+TerrainStyle parseStyle(std::string_view value) {
+    if (value == "underwater") {
+        return TerrainStyle::underwater;
+    }
+    if (value == "depth") {
+        return TerrainStyle::depth;
+    }
+    if (value == "relief") {
+        return TerrainStyle::relief;
+    }
+    if (value == "contours") {
+        return TerrainStyle::contours;
+    }
+    throw std::runtime_error("Unknown terrain style: " + std::string(value) +
+                             ". Use underwater, depth, relief, or contours.");
 }
 
 template <typename T>
@@ -111,6 +131,8 @@ Options parseOptions(int argc, char** argv) {
                 options.gridMeters = number(value(), arg, 2.0, 500.0);
             } else if (arg == "--exaggeration") {
                 options.exaggeration = number(value(), arg, 1.0f, 25.0f);
+            } else if (arg == "--style") {
+                options.style = parseStyle(value());
             } else if (arg == "--frames") {
                 options.frames = number(value(), arg, 1, 1'000'000);
             } else {
@@ -199,8 +221,19 @@ public:
 struct Input {
     Camera& camera;
     float& exaggeration;
+    TerrainStyle style;
     std::optional<std::pair<double, double>> cursor;
 };
+
+TerrainStyle nextStyle(TerrainStyle style) {
+    switch (style) {
+        case TerrainStyle::underwater: return TerrainStyle::depth;
+        case TerrainStyle::depth: return TerrainStyle::relief;
+        case TerrainStyle::relief: return TerrainStyle::contours;
+        case TerrainStyle::contours: return TerrainStyle::underwater;
+    }
+    return TerrainStyle::underwater;
+}
 
 void keyPressed(GLFWwindow* window, int key, int, int action, int) {
     if (action != GLFW_PRESS) {
@@ -212,6 +245,10 @@ void keyPressed(GLFWwindow* window, int key, int, int action, int) {
         case GLFW_KEY_T: input.camera.toggleTour(); break;
         case GLFW_KEY_SPACE: input.camera.togglePause(); break;
         case GLFW_KEY_HOME: input.camera.reset(); break;
+        case GLFW_KEY_V:
+            input.style = nextStyle(input.style);
+            input.camera.setUnderwater(input.style == TerrainStyle::underwater);
+            break;
         case GLFW_KEY_MINUS: input.exaggeration = std::max(1.0f, input.exaggeration - 1.0f); break;
         case GLFW_KEY_EQUAL: input.exaggeration = std::min(25.0f, input.exaggeration + 1.0f); break;
         default: break;
@@ -232,7 +269,7 @@ void cursorMoved(GLFWwindow* window, double x, double y) {
     input.cursor.emplace(x, y);
 }
 
-void pollMovement(GLFWwindow* window, Camera& camera, float dt) {
+void pollMovement(GLFWwindow* window, Camera& camera, float dt, float exaggeration) {
     const auto pressed = [window](int key) { return glfwGetKey(window, key) == GLFW_PRESS; };
     const auto axis = [&](int positive, int negative) {
         return static_cast<float>(pressed(positive)) - static_cast<float>(pressed(negative));
@@ -247,7 +284,7 @@ void pollMovement(GLFWwindow* window, Camera& camera, float dt) {
     const float vertical = axis(GLFW_KEY_E, GLFW_KEY_Q);
     if (forward != 0 || side != 0 || vertical != 0) {
         const auto boost = pressed(GLFW_KEY_LEFT_SHIFT) || pressed(GLFW_KEY_RIGHT_SHIFT);
-        camera.move(forward, side, vertical, boost ? 3.0f : 1.0f, dt);
+        camera.move(forward, side, vertical, boost ? 3.0f : 1.0f, dt, exaggeration);
     }
 }
 
@@ -255,7 +292,7 @@ void runViewer(const Options& options, const Mesh& mesh) {
     const GlfwSession glfw;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     const std::string title = "Harbor Flyover | NOAA ENC " + options.cell.stem().string() +
-                              " | Interpolated terrain | WASD fly, right drag look, T tour";
+                              " | Interpolated terrain | WASD fly, right drag look, V style";
     std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window{
         glfwCreateWindow(1280, 800, title.c_str(), nullptr, nullptr), glfwDestroyWindow
     };
@@ -264,8 +301,9 @@ void runViewer(const Options& options, const Mesh& mesh) {
     }
 
     Camera camera(mesh);
+    camera.setUnderwater(options.style == TerrainStyle::underwater);
     float exaggeration = options.exaggeration;
-    Input input{camera, exaggeration, {}};
+    Input input{camera, exaggeration, options.style, {}};
     glfwSetWindowUserPointer(window.get(), &input);
     glfwSetKeyCallback(window.get(), keyPressed);
     glfwSetCursorPosCallback(window.get(), cursorMoved);
@@ -294,10 +332,10 @@ void runViewer(const Options& options, const Mesh& mesh) {
         const auto now = Clock::now();
         const auto dt = std::min(std::chrono::duration<float>(now - lastFrame).count(), 0.1f);
         lastFrame = now;
-        pollMovement(window.get(), camera, dt);
+        pollMovement(window.get(), camera, dt, exaggeration);
         camera.advance(dt);
         const float aspect = static_cast<float>(width) / static_cast<float>(height);
-        const bool submitted = renderer.draw(camera.frame(aspect, exaggeration));
+        const bool submitted = renderer.draw(camera.frame(aspect, exaggeration, input.style));
         if (submitted && options.frames > 0 && ++frames == options.frames) {
             std::cout << "Submitted " << frames << " Vulkan frames\n";
             break;

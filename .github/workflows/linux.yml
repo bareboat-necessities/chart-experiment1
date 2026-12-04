@@ -33,11 +33,13 @@ jobs:
           build/harbor-flyover --prepare | tee warm-cache.log
           grep -q '^Built terrain:' cold-cache.log
           grep -q '^Cache hit:' warm-cache.log
-      - name: Verify charted land elevations in Bar Harbor
+      - name: Verify charted and raster land elevations
         shell: bash
         run: |
           bash scripts/download-demo.sh --cell US5ME2GM
           build/harbor-land-test data/ENC_ROOT/US5ME2GM/US5ME2GM.000
+          bash scripts/download-demo.sh --cell US5NYCLG
+          build/harbor-dem-terrain-test data/ENC_ROOT/US5NYCLG/US5NYCLG.000
       - name: Render NOAA scenes under Vulkan validation
         shell: bash
         run: |

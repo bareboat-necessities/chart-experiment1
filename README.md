@@ -67,6 +67,43 @@ Increase `--grid-m` for larger cells or a smaller mesh. The regular grid is
 limited to 750,000 sample sites. `--prepare` builds or verifies the cache
 without opening a window. `--help` lists all options.
 
+### Add a land elevation raster
+
+Use a local georeferenced GeoTIFF with one elevation band or an unzipped
+SRTM `.hgt` tile with `--dem`. List your best source first and repeat `--dem` for adjacent tiles or
+lower-resolution gap coverage. The viewer resamples the first valid raster
+onto the land grid, preserves surveyed ENC spot heights, and uses ENC terrain
+for gaps. The chart supplies the shoreline and seabed.
+
+For the Hudson Highlands, this example fetches a USGS 3DEP crop at a requested
+10 m pixel spacing using Python 3 and then displays it at true vertical scale.
+
+```sh
+bash scripts/download-demo.sh --cell US5NYCLG
+python3 scripts/download-3dep.py --bbox -74.035 41.242 -73.940 41.333 \
+  --output data/hudson-highlands-3dep.tif
+./build/harbor-flyover --style depth --exaggeration 1 \
+  --dem data/hudson-highlands-3dep.tif data/ENC_ROOT/US5NYCLG/US5NYCLG.000
+```
+
+| Source | Product |
+| --- | --- |
+| [USGS 3DEP / The National Map](https://www.usgs.gov/faqs/what-types-elevation-datasets-are-available-what-formats-do-they-come-and-where-can-i-download) | Bare-earth GeoTIFF, typically NAVD88 on the US mainland |
+| [SRTM 1 Arc-Second Global](https://www.usgs.gov/centers/eros/science/usgs-eros-archive-digital-elevation-shuttle-radar-topography-mission-srtm) | About 30 m spacing, EGM96 heights, available as HGT or GeoTIFF |
+| [NOAA Digital Coast](https://coast.noaa.gov/digitalcoast/data/coastallidar.html) | Coastal lidar terrain GeoTIFFs, with datum and resolution specified per product |
+| [Copernicus GLO-30](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM) | About 30 m surface model that includes buildings and vegetation |
+
+Keep the original filenames of extracted SRTM tiles. For the Hudson Highlands,
+pass `--dem data/N41W074.hgt --dem data/N41W075.hgt` using the
+[SRTM tiles from ESA](https://step.esa.int/auxdata/dem/SRTMGL1/).
+
+Horizontal coordinates are reprojected automatically. DEM heights remain in
+their native datum unless you supply an offset. For a known local datum
+difference, put `--dem-offset-m N` immediately after the corresponding
+`--dem` to add `N` metres. For a larger area with varying offsets, convert the
+raster to the desired vertical datum before importing it. NOAA's
+[VDatum](https://vdatum.noaa.gov/) covers many US coastal areas.
+
 | Control | Action |
 | --- | --- |
 | W / A / S / D | Fly forward, left, back, or right |
@@ -124,8 +161,9 @@ from the same terrain mesh.
 The cache stores validated vertices, normals, materials, and triangle indices
 in a versioned binary file under
 `${XDG_CACHE_HOME:-$HOME/.cache}/chart-experiment1`. The key includes the source
-cell and its numeric updates, grid spacing, elevation offset, and cache version. A cache
-hit skips GDAL and terrain reconstruction. The renderer uploads the cached
+cell and its numeric updates, grid spacing, raster dependencies and order,
+elevation offsets, and cache version. A cache hit skips terrain reconstruction
+and reuses the projected mesh. The renderer uploads the cached
 mesh to device-local Vulkan buffers once and draws it with an indexed draw
 each frame. The camera and relief multiplier are shader parameters.
 

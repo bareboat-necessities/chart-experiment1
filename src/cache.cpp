@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 // Bump this when either the encoding or terrain generation changes. The tag is
 // also included in the fingerprint so differently versioned viewers can coexist.
-constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '3'};
+constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '4'};
 constexpr std::size_t fingerprintLength = 16;
 constexpr std::size_t vertexCountOffset = formatTag.size() + fingerprintLength;
 constexpr std::size_t indexCountOffset = vertexCountOffset + sizeof(std::uint32_t);
@@ -113,7 +113,7 @@ void addFile(Checksum& checksum, const fs::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (size < 0 || !input.seekg(0)) {
-        throw std::runtime_error("Cannot read ENC data file " + path.string());
+        throw std::runtime_error("Cannot read terrain source " + path.string());
     }
     checksum.addInteger(static_cast<std::uint64_t>(size));
 
@@ -122,13 +122,13 @@ void addFile(Checksum& checksum, const fs::path& path) {
     while (remaining > 0) {
         const auto count = std::min(remaining, static_cast<std::streamoff>(buffer.size()));
         if (!input.read(buffer.data(), count)) {
-            throw std::runtime_error("Cannot read ENC data file " + path.string());
+            throw std::runtime_error("Cannot read terrain source " + path.string());
         }
         checksum.add(std::as_bytes(std::span(buffer).first(static_cast<std::size_t>(count))));
         remaining -= count;
     }
     if (input.peek() != std::char_traits<char>::eof() || input.bad()) {
-        throw std::runtime_error("ENC data file changed while reading " + path.string());
+        throw std::runtime_error("Terrain source changed while reading " + path.string());
     }
 }
 
@@ -231,7 +231,8 @@ private:
 
 } // namespace
 
-std::string chartFingerprint(const fs::path& cell, double gridMeters, double elevationOffsetMeters) {
+std::string chartFingerprint(const fs::path& cell, double gridMeters, double elevationOffsetMeters,
+                             std::span<const ElevationRaster> rasters) {
     if (updateNumber(cell) != 0 || !fs::is_regular_file(cell)) {
         throw std::invalid_argument("Expected an ENC base cell (.000) at " + cell.string());
     }
@@ -258,9 +259,27 @@ std::string chartFingerprint(const fs::path& cell, double gridMeters, double ele
     checksum.add(std::as_bytes(std::span(formatTag)));
     checksum.addInteger(std::bit_cast<std::uint64_t>(gridMeters));
     checksum.addInteger(std::bit_cast<std::uint64_t>(elevationOffsetMeters + 0.0));
+    checksum.addInteger(files.size());
     for (const auto& [number, path] : files) {
         checksum.addInteger(static_cast<std::uint64_t>(number));
         addFile(checksum, path);
+    }
+    checksum.addInteger(rasters.size());
+    for (const auto& raster : rasters) {
+        if (!std::isfinite(raster.offsetMeters)) {
+            throw std::invalid_argument("The DEM elevation offset must be finite");
+        }
+        checksum.addInteger(std::bit_cast<std::uint64_t>(raster.offsetMeters + 0.0));
+        auto dependencies = elevationRasterDependencies(raster.path);
+        std::ranges::sort(dependencies);
+        checksum.addInteger(dependencies.size());
+        for (const auto& dependency : dependencies) {
+            // The filename carries coordinates for SRTM tiles.
+            const auto name = dependency.filename().string();
+            checksum.addInteger(name.size());
+            checksum.add(std::as_bytes(std::span(name)));
+            addFile(checksum, dependency);
+        }
     }
     return hexFingerprint(checksum.value());
 }

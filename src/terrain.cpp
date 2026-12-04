@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "elevation_raster.hpp"
 #include "enc_features.hpp"
 
 #include <algorithm>
@@ -913,13 +914,18 @@ std::vector<float> distanceToWater(const Grid& grid, const Masks& masks) {
 }
 
 std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Masks& masks,
-                             const SampleTree& samples, const SampleTree* elevations) {
+                             const SampleTree& samples, const SampleTree* elevations,
+                             std::span<const float> rasterElevations) {
     std::vector<Node> nodes(grid.size());
     const auto shoreDistances = elevations ? distanceToWater(grid, masks) : std::vector<float>{};
     for (int row = 0; row < grid.height; ++row) {
         for (int column = 0; column < grid.width; ++column) {
             const auto i = grid.index(column, row);
             if (masks.isLand(i)) {
+                if (!rasterElevations.empty() && std::isfinite(rasterElevations[i])) {
+                    nodes[i] = {Material::land, rasterElevations[i]};
+                    continue;
+                }
                 const auto elevation = elevations ? elevations->elevationAt(
                     grid, masks, grid.x(column), grid.z(row), shoreDistances[i])
                                                   : 0.0;
@@ -1427,7 +1433,8 @@ private:
 
 } // namespace
 
-Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters, double elevationOffsetMeters) {
+Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters, double elevationOffsetMeters,
+                  std::span<const ElevationRaster> rasters) {
     if (!std::isfinite(gridMeters) || gridMeters < minGridMeters || gridMeters > maxGridMeters) {
         throw std::runtime_error("Terrain grid spacing must be between 2 and 500 meters");
     }
@@ -1454,7 +1461,20 @@ Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters, double e
         elevations.emplace(std::move(elevationSamples));
     }
 
-    const auto nodes = sampleGrid(bathymetry, grid, masks, samples, elevations ? &*elevations : nullptr);
+    std::vector<float> rasterElevations;
+    if (!rasters.empty()) {
+        const auto* sceneSrs = projection->GetTargetCS();
+        if (!sceneSrs) {
+            throw std::runtime_error("Cannot determine the projection for land elevation rasters");
+        }
+        rasterElevations = sampleElevationRasters(rasters, *sceneSrs, grid.x0, grid.z0,
+                                                   grid.step, grid.width, grid.height);
+        if (rasterElevations.size() != grid.size()) {
+            throw std::runtime_error("Land elevation raster did not produce the expected terrain grid");
+        }
+    }
+    const auto nodes = sampleGrid(bathymetry, grid, masks, samples, elevations ? &*elevations : nullptr,
+                                  rasterElevations);
     auto mesh = Surface(grid, nodes).triangulate(soundings, water, elevationAnchors, land);
     appendChartFeatures(*dataset, *projection, mesh, gridMeters, elevationOffsetMeters);
     return mesh;

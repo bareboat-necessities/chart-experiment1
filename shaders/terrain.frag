@@ -23,6 +23,7 @@ const uint underwaterStyle = 3;
 // Linear values matching the renderer's sRGB clear color.
 const vec3 background = vec3(0.004401, 0.008682, 0.016133);
 const vec3 underwaterHaze = vec3(0.019, 0.100, 0.133);
+const vec3 landAlbedo = vec3(0.79, 0.66, 0.20);
 const vec3 sunDirection = normalize(vec3(-0.86, 0.34, 0.38));
 
 vec3 linearToSrgb(vec3 value) {
@@ -53,7 +54,7 @@ void main() {
     vec3 albedo;
     if (underwater) {
         // Keep the material nearly uniform so lighting and perspective show shape.
-        albedo = mix(vec3(0.31, 0.37, 0.32), vec3(0.20, 0.24, 0.20), land);
+        albedo = mix(vec3(0.31, 0.37, 0.32), 0.52 * landAlbedo, land);
     } else if (frame.style == reliefStyle) {
         albedo = vec3(mix(0.54, 0.48, land));
     } else {
@@ -61,7 +62,7 @@ void main() {
         vec3 shallow = vec3(0.38, 0.58, 0.51);
         vec3 deep = vec3(0.23, 0.36, 0.46);
         vec3 seabed = mix(shallow, deep, depthFraction);
-        albedo = mix(seabed, vec3(0.54, 0.46, 0.34), land);
+        albedo = mix(seabed, landAlbedo, land);
     }
     if (frame.style == contourStyle) {
         float gradient = fwidth(depth);

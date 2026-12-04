@@ -138,16 +138,22 @@ std::vector<const harbor::Vertex*> indexedWaterVertices(const harbor::Mesh& mesh
         const auto& p = mesh.vertices[a];
         const auto& q = mesh.vertices[b];
         const auto& r = mesh.vertices[c];
+        if (p.material != q.material || p.material != r.material) {
+            throw std::runtime_error("The mesh contains a mixed-material triangle");
+        }
+        if (!harbor::isTerrainMaterial(p.material)) {
+            continue;
+        }
         const double area = (static_cast<double>(q.z) - p.z) * (static_cast<double>(r.x) - p.x) -
                             (static_cast<double>(q.x) - p.x) * (static_cast<double>(r.z) - p.z);
-        if (!(area > 0.0) || p.material != q.material || p.material != r.material) {
-            throw std::runtime_error("The mesh contains a degenerate, inverted, or mixed-material triangle");
+        if (!(area > 0.0)) {
+            throw std::runtime_error("The terrain contains a degenerate or inverted triangle");
         }
     }
     std::vector<const harbor::Vertex*> water;
     for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
         const auto& vertex = mesh.vertices[i];
-        if (referenced[i] && vertex.material == 0.0f) {
+        if (referenced[i] && vertex.material == harbor::materialCode(harbor::VertexMaterial::water)) {
             water.push_back(&vertex);
         }
     }

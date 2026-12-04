@@ -16,12 +16,12 @@ layout(push_constant) uniform Frame {
 layout(location = 0) out vec3 worldPosition;
 layout(location = 1) out vec3 reliefNormal;
 layout(location = 2) out float depth;
-layout(location = 3) flat out float land;
+layout(location = 3) flat out float sourceMaterial;
 
 void main() {
     worldPosition = vec3(position.x, position.y * frame.exaggeration, position.z);
     reliefNormal = vec3(normal.x, normal.y / frame.exaggeration, normal.z);
     depth = -position.y;
-    land = material;
+    sourceMaterial = material;
     gl_Position = frame.viewProjection * vec4(worldPosition, 1.0);
 }

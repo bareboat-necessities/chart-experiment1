@@ -14,12 +14,16 @@ layout(constant_id = 0) const uint srgbAttachment = 1;
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 reliefNormal;
 layout(location = 2) in float depth;
-layout(location = 3) flat in float land;
+layout(location = 3) flat in float sourceMaterial;
 layout(location = 0) out vec4 color;
 
 const uint reliefStyle = 1;
 const uint contourStyle = 2;
 const uint underwaterStyle = 3;
+// Match VertexMaterial in mesh.hpp.
+const float landMaterial = 1.0;
+const float depthFeatureMaterial = 2.0;
+const float elevationFeatureMaterial = 3.0;
 // Linear values matching the renderer's sRGB clear color.
 const vec3 background = vec3(0.004401, 0.008682, 0.016133);
 const vec3 underwaterHaze = vec3(0.019, 0.100, 0.133);
@@ -51,8 +55,21 @@ float caustic(vec2 point) {
 
 void main() {
     bool underwater = frame.style == underwaterStyle;
+    bool feature = sourceMaterial >= depthFeatureMaterial;
+    float land = sourceMaterial == landMaterial ? 1.0 : 0.0;
+    float water = sourceMaterial == 0.0 ? 1.0 : 0.0;
     vec3 albedo;
-    if (underwater) {
+    if (feature) {
+        if (frame.style == reliefStyle) {
+            albedo = vec3(0.86);
+        } else if (sourceMaterial == depthFeatureMaterial) {
+            albedo = vec3(0.98, 0.26, 0.05);
+        } else if (sourceMaterial == elevationFeatureMaterial) {
+            albedo = vec3(0.76, 0.35, 0.94);
+        } else {
+            albedo = vec3(0.15, 0.83, 0.95);
+        }
+    } else if (underwater) {
         // Keep the material nearly uniform so lighting and perspective show shape.
         albedo = mix(vec3(0.31, 0.37, 0.32), 0.52 * landAlbedo, land);
     } else if (frame.style == reliefStyle) {
@@ -68,16 +85,16 @@ void main() {
         float gradient = fwidth(depth);
         float minor = 0.13 * isoline(depth, 2.0, gradient);
         float major = 0.22 * isoline(depth, 10.0, gradient);
-        albedo *= 1.0 - (1.0 - land) * max(minor, major);
+        albedo *= 1.0 - water * max(minor, major);
     }
 
     // Light from a low angle so slopes facing towards and away from it read distinctly.
     // Evaluate lighting in linear RGB. The sRGB attachment encodes the result on write.
     float direct = max(0.0, dot(normalize(reliefNormal), sunDirection));
-    vec3 shaded = albedo * (0.14 + 1.45 * direct);
+    vec3 shaded = albedo * (feature ? 0.62 + 0.48 * direct : 0.14 + 1.45 * direct);
     if (underwater) {
         float shallowLight = 1.0 - 0.55 * clamp(depth / frame.depthRange, 0.0, 1.0);
-        shaded *= 1.0 + 0.14 * (1.0 - land) * shallowLight * caustic(worldPosition.xz);
+        shaded *= 1.0 + 0.14 * water * shallowLight * caustic(worldPosition.xz);
     }
     vec3 offset = frame.eye - worldPosition;
     float distanceRatio = dot(offset, offset) / (frame.fogDistance * frame.fogDistance);

@@ -33,7 +33,12 @@ jobs:
           build/harbor-flyover --prepare | tee warm-cache.log
           grep -q '^Built terrain:' cold-cache.log
           grep -q '^Cache hit:' warm-cache.log
-      - name: Render Boston and New York terrain under Vulkan validation
+      - name: Verify charted land elevations in Bar Harbor
+        shell: bash
+        run: |
+          bash scripts/download-demo.sh --cell US5ME2GM
+          build/harbor-land-test data/ENC_ROOT/US5ME2GM/US5ME2GM.000
+      - name: Render NOAA scenes under Vulkan validation
         shell: bash
         run: |
           export XDG_CACHE_HOME="$RUNNER_TEMP/enc-cache"
@@ -58,3 +63,4 @@ jobs:
             bash scripts/download-demo.sh --cell "$cell"
             render "vulkan-$cell.log" --style depth --grid-m "$grid" "data/ENC_ROOT/$cell/$cell.000"
           done
+          render vulkan-land.log --style depth --exaggeration 1 data/ENC_ROOT/US5ME2GM/US5ME2GM.000

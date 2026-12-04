@@ -9,8 +9,9 @@
 
 namespace harbor {
 
-// Includes the contents of the base cell and its sibling updates, grid size, and cache schema.
-std::string chartFingerprint(const std::filesystem::path& cell, double gridMeters);
+// Includes the base cell, updates, grid spacing, elevation offset, and cache schema.
+std::string chartFingerprint(const std::filesystem::path& cell, double gridMeters,
+                             double elevationOffsetMeters = 0.0);
 
 // Unavailable, mismatched, or damaged files are cache misses.
 std::optional<Mesh> readCache(const std::filesystem::path& file, std::string_view fingerprint);

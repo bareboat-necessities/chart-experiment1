@@ -59,6 +59,7 @@ void testSourceFingerprint(const fs::path& directory) {
     writeFile(base, "original ENC cell contents");
     const auto original = harbor::chartFingerprint(base, 20.0);
     require(harbor::chartFingerprint(base, 21.0) != original, "Grid spacing did not affect key");
+    require(harbor::chartFingerprint(base, 20.0, 1.4) != original, "Elevation offset did not affect key");
 
     writeFile(directory / "unrelated.001", "unrelated update");
     require(harbor::chartFingerprint(base, 20.0) == original, "Unrelated sibling affected key");
@@ -82,8 +83,11 @@ void testCacheFile(const fs::path& directory) {
     const harbor::Mesh mesh{
         {{1.0f, -5.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
          {0.0f, -2.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
-         {1.0f, -5.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f}},
-        {0, 1, 2}};
+         {1.0f, -5.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+         {1.0f, -3.0f, 1.0f, 0.0f, 1.0f, 0.0f, harbor::materialCode(harbor::VertexMaterial::depthFeature)},
+         {0.0f, -3.0f, 1.0f, 0.0f, 1.0f, 0.0f, harbor::materialCode(harbor::VertexMaterial::depthFeature)},
+         {1.0f, -3.0f, 2.0f, 0.0f, 1.0f, 0.0f, harbor::materialCode(harbor::VertexMaterial::depthFeature)}},
+        {0, 1, 2, 3, 4, 5}};
 
     require(!harbor::readCache(cache, key), "Missing cache file did not miss");
     harbor::writeCache(cache, key, mesh);

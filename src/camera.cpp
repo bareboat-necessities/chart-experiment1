@@ -50,9 +50,12 @@ DiveTrack findDiveTrack(const Mesh& mesh, float x0, float z0, float span, float 
 
     DiveTrack track;
     for (const auto& vertex : mesh.vertices) {
+        if (!isTerrainMaterial(vertex.material)) {
+            continue;
+        }
         const int x = std::clamp(static_cast<int>((vertex.x - x0) / spacing), 0, resolution - 1);
         const int z = std::clamp(static_cast<int>((vertex.z - z0) / spacing), 0, resolution - 1);
-        const float depth = vertex.material == 0 ? -vertex.y : 0.0f;
+        const float depth = vertex.material == materialCode(VertexMaterial::water) ? -vertex.y : 0.0f;
         auto& bin = at(x, z);
         ++bin.vertices;
         bin.shallowest = std::min(bin.shallowest, depth);
@@ -171,11 +174,14 @@ Camera::Camera(const Mesh& mesh) {
     double wetX = 0, wetZ = 0;
     std::vector<float> depths;
     for (const auto& vertex : mesh.vertices) {
+        if (!isTerrainMaterial(vertex.material)) {
+            continue;
+        }
         minX = std::min(minX, vertex.x);
         minZ = std::min(minZ, vertex.z);
         maxX = std::max(maxX, vertex.x);
         maxZ = std::max(maxZ, vertex.z);
-        if (vertex.material == 0) {
+        if (vertex.material == materialCode(VertexMaterial::water)) {
             ++wetCount;
             wetX += vertex.x;
             wetZ += vertex.z;

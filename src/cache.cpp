@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 // Bump this when either the encoding or terrain generation changes. The tag is
 // also included in the fingerprint so differently versioned viewers can coexist.
-constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
+constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '3'};
 constexpr std::size_t fingerprintLength = 16;
 constexpr std::size_t vertexCountOffset = formatTag.size() + fingerprintLength;
 constexpr std::size_t indexCountOffset = vertexCountOffset + sizeof(std::uint32_t);
@@ -142,7 +142,10 @@ bool validMesh(const Mesh& mesh) {
         std::ranges::all_of(mesh.vertices, [](const Vertex& v) {
             return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
                 std::isfinite(v.nx) && std::isfinite(v.ny) && std::isfinite(v.nz) &&
-                (v.material == 0.0f || v.material == 1.0f);
+                (isTerrainMaterial(v.material) ||
+                 v.material == materialCode(VertexMaterial::depthFeature) ||
+                 v.material == materialCode(VertexMaterial::elevationFeature) ||
+                 v.material == materialCode(VertexMaterial::clearanceFeature));
         }) &&
         std::ranges::all_of(mesh.indices, [&mesh](std::uint32_t index) {
             return index < mesh.vertices.size();
@@ -228,12 +231,15 @@ private:
 
 } // namespace
 
-std::string chartFingerprint(const fs::path& cell, double gridMeters) {
+std::string chartFingerprint(const fs::path& cell, double gridMeters, double elevationOffsetMeters) {
     if (updateNumber(cell) != 0 || !fs::is_regular_file(cell)) {
         throw std::invalid_argument("Expected an ENC base cell (.000) at " + cell.string());
     }
     if (!std::isfinite(gridMeters) || gridMeters <= 0.0) {
         throw std::invalid_argument("The terrain grid spacing must be positive and finite");
+    }
+    if (!std::isfinite(elevationOffsetMeters)) {
+        throw std::invalid_argument("The chart elevation offset must be finite");
     }
 
     const auto directory = cell.has_parent_path() ? cell.parent_path() : fs::path(".");
@@ -251,6 +257,7 @@ std::string chartFingerprint(const fs::path& cell, double gridMeters) {
     Checksum checksum;
     checksum.add(std::as_bytes(std::span(formatTag)));
     checksum.addInteger(std::bit_cast<std::uint64_t>(gridMeters));
+    checksum.addInteger(std::bit_cast<std::uint64_t>(elevationOffsetMeters + 0.0));
     for (const auto& [number, path] : files) {
         checksum.addInteger(static_cast<std::uint64_t>(number));
         addFile(checksum, path);

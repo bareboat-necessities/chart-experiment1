@@ -34,6 +34,7 @@ struct Options {
     fs::path cell{demoCell};
     fs::path cacheDirectory;
     double gridMeters{12.0};
+    double elevationOffsetMeters{};
     float exaggeration{8.0f};
     TerrainStyle style{TerrainStyle::underwater};
     int frames{};
@@ -48,7 +49,8 @@ void printHelp() {
         "Usage: harbor-flyover [options] [ENC cell.000]\n"
         "Default cell: " << demoCell << " (get it with scripts/download-demo.sh)\n\n"
         "  --grid-m N           Terrain sample spacing in metres (2–500, default 12)\n"
-        "  --exaggeration N     Bathymetry height multiplier (1–25, default 8)\n"
+        "  --elevation-offset-m N  Add N metres to align chart elevations to sounding datum\n"
+        "  --exaggeration N     Vertical relief multiplier (1–25, default 8)\n"
         "  --style STYLE        underwater, depth, relief, or contours (default underwater)\n"
         "  --prepare            Build or verify the mesh cache without opening a window\n"
         "  --cache-dir PATH     Override the XDG cache directory\n"
@@ -128,7 +130,10 @@ Options parseOptions(int argc, char** argv) {
                     throw std::runtime_error("--cache-dir requires a nonempty directory");
                 }
             } else if (arg == "--grid-m") {
-                options.gridMeters = number(value(), arg, 2.0, 500.0);
+                options.gridMeters = number(value(), arg, harbor::minGridMeters, harbor::maxGridMeters);
+            } else if (arg == "--elevation-offset-m") {
+                options.elevationOffsetMeters = number(value(), arg, -harbor::maxElevationOffsetMeters,
+                                                       harbor::maxElevationOffsetMeters);
             } else if (arg == "--exaggeration") {
                 options.exaggeration = number(value(), arg, 1.0f, 25.0f);
             } else if (arg == "--style") {
@@ -169,7 +174,8 @@ Mesh loadMesh(const Options& options) {
     fs::path path;
     if (options.cache && !options.cacheDirectory.empty()) {
         try {
-            fingerprint = harbor::chartFingerprint(options.cell, options.gridMeters);
+            fingerprint = harbor::chartFingerprint(options.cell, options.gridMeters,
+                                                   options.elevationOffsetMeters);
             path = options.cacheDirectory / (options.cell.stem().string() + "-" + fingerprint + ".mesh");
             if (auto cached = harbor::readCache(path, fingerprint)) {
                 reportMesh("Cache hit", *cached, start);
@@ -184,11 +190,12 @@ Mesh loadMesh(const Options& options) {
     }
 
     start = Clock::now();
-    auto mesh = harbor::buildTerrain(options.cell, options.gridMeters);
+    auto mesh = harbor::buildTerrain(options.cell, options.gridMeters, options.elevationOffsetMeters);
     reportMesh("Built terrain", mesh, start);
     if (!path.empty()) {
         try {
-            if (fingerprint != harbor::chartFingerprint(options.cell, options.gridMeters)) {
+            if (fingerprint != harbor::chartFingerprint(options.cell, options.gridMeters,
+                                                       options.elevationOffsetMeters)) {
                 throw std::runtime_error("ENC files changed while building the mesh; run again");
             }
             harbor::writeCache(path, fingerprint, mesh);

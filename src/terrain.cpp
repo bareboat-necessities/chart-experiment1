@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "enc_features.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,8 +71,8 @@ struct Bathymetry {
 struct Sample {
     double x;
     double z;
-    double depth;
-    bool sounding;
+    double value;
+    bool spot;
 
     double axis(int axisIndex) const {
         return axisIndex == 0 ? x : z;
@@ -111,6 +112,10 @@ enum class Material {
     water,
     land,
 };
+
+float materialCode(Material material) {
+    return materialCode(material == Material::land ? VertexMaterial::land : VertexMaterial::water);
+}
 
 struct Node {
     Material material = Material::uncharted;
@@ -380,6 +385,8 @@ struct Masks {
     bool isWater(std::size_t index) const {
         return cover[index] == 1 && water[index] > 0;
     }
+
+    bool isLand(std::size_t index) const { return cover[index] == 2; }
 };
 
 Masks rasterize(const Bathymetry& data, const Grid& grid) {
@@ -415,11 +422,11 @@ Masks rasterize(const Bathymetry& data, const Grid& grid) {
 
 void appendSample(std::vector<Sample>& samples, Sample sample) {
     if (!std::isfinite(sample.x) || !std::isfinite(sample.z) ||
-        !std::isfinite(sample.depth) || std::abs(sample.depth) > 12'000.0) {
+        !std::isfinite(sample.value) || std::abs(sample.value) > 12'000.0) {
         return;
     }
     if (samples.size() == maxSamples) {
-        throw std::runtime_error("ENC depth sample limit exceeded. Increase --grid-m or use a smaller cell.");
+        throw std::runtime_error("ENC terrain sample limit exceeded. Increase --grid-m or use a smaller cell.");
     }
     samples.push_back(sample);
 }
@@ -438,11 +445,11 @@ void sampleSoundings(const OGRGeometry& geometry, std::vector<Sample>& samples) 
     }
 }
 
-void sampleContour(const OGRGeometry& geometry, double depth, double spacing, std::vector<Sample>& samples) {
+void sampleContour(const OGRGeometry& geometry, double value, double spacing, std::vector<Sample>& samples) {
     const auto type = wkbFlatten(geometry.getGeometryType());
     if (type == wkbMultiLineString) {
         for (const auto* line : *geometry.toMultiLineString()) {
-            sampleContour(*line, depth, spacing, samples);
+            sampleContour(*line, value, spacing, samples);
         }
         return;
     }
@@ -451,7 +458,7 @@ void sampleContour(const OGRGeometry& geometry, double depth, double spacing, st
     }
 
     const auto& line = *geometry.toLineString();
-    appendSample(samples, {line.getX(0), -line.getY(0), depth, false});
+    appendSample(samples, {line.getX(0), -line.getY(0), value, false});
     double nextSample = spacing;
     for (int i = 1; i < line.getNumPoints(); ++i) {
         const double x = line.getX(i - 1);
@@ -461,13 +468,13 @@ void sampleContour(const OGRGeometry& geometry, double depth, double spacing, st
         const double distance = std::hypot(dx, dz);
         for (; nextSample <= distance; nextSample += spacing) {
             const double fraction = nextSample / distance;
-            appendSample(samples, {x + fraction * dx, z + fraction * dz, depth, false});
+            appendSample(samples, {x + fraction * dx, z + fraction * dz, value, false});
         }
         nextSample -= distance;
     }
     if (nextSample < spacing * 0.65) {
         const int end = line.getNumPoints() - 1;
-        appendSample(samples, {line.getX(end), -line.getY(end), depth, false});
+        appendSample(samples, {line.getX(end), -line.getY(end), value, false});
     }
 }
 
@@ -494,15 +501,103 @@ std::vector<Sample> readSamples(GDALDataset& dataset, OGRCoordinateTransformatio
     return samples;
 }
 
-struct Sounding {
+bool isElevationGeometry(const OGRGeometry& geometry) {
+    switch (wkbFlatten(geometry.getGeometryType())) {
+        case wkbPoint:
+        case wkbMultiPoint:
+        case wkbLineString:
+        case wkbMultiLineString:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void sampleElevation(const OGRGeometry& geometry, double height, double spacing, std::vector<Sample>& samples) {
+    switch (wkbFlatten(geometry.getGeometryType())) {
+        case wkbPoint: {
+            const auto& point = *geometry.toPoint();
+            if (!point.IsEmpty()) {
+                appendSample(samples, {point.getX(), -point.getY(), height, true});
+            }
+            break;
+        }
+        case wkbMultiPoint:
+            for (const auto* point : *geometry.toMultiPoint()) {
+                sampleElevation(*point, height, spacing, samples);
+            }
+            break;
+        default:
+            sampleContour(geometry, height, spacing, samples);
+            break;
+    }
+}
+
+std::vector<Sample> readLandSamples(GDALDataset& dataset, OGRCoordinateTransformation& projection,
+                                    double step, double offset) {
+    std::optional<double> chartDatum;
+    std::optional<double> soundingDatum;
+    if (auto* metadata = dataset.GetLayerByName("DSID")) {
+        metadata->ResetReading();
+        if (auto header = Feature(metadata->GetNextFeature(), &OGRFeature::DestroyFeature)) {
+            chartDatum = field(*header, "DSPM_VDAT");
+            soundingDatum = field(*header, "DSPM_SDAT");
+        }
+    }
+    const double datumOffset = chartDatum && *chartDatum > 0.0 && chartDatum == soundingDatum ? 0.0 : offset;
+
+    // A single offset only aligns measurements in the cell's default vertical datum.
+    std::vector<Geometry> otherDatums;
+    visitFeatures(dataset, "M_VDAT", [&](const OGRFeature& feature, const OGRGeometry& geometry) {
+        const auto datum = field(feature, "VERDAT");
+        if (datum && datum != chartDatum && isPolygonal(geometry)) {
+            otherDatums.emplace_back(geometry.clone());
+        }
+    });
+
+    std::vector<Sample> samples;
+    for (int i = 0; i < dataset.GetLayerCount(); ++i) {
+        auto* layer = dataset.GetLayer(i);
+        if (!layer) {
+            continue;
+        }
+        const std::string_view name(layer->GetName());
+        // Elevations on these surfaces describe their water or ice, rather than the ground.
+        if (name == "LAKARE" || name == "ICEARE" || layer->GetLayerDefn()->GetFieldIndex("ELEVAT") < 0) {
+            continue;
+        }
+        visitFeatures(dataset, name.data(), [&](const OGRFeature& feature, const OGRGeometry& geometry) {
+            const auto height = field(feature, "ELEVAT");
+            if (!height || !isElevationGeometry(geometry)) {
+                return;
+            }
+            const auto datum = field(feature, "VERDAT");
+            if (datum && datum != chartDatum) {
+                return;
+            }
+            if (!datum && std::ranges::any_of(otherDatums, [&](const Geometry& area) {
+                    return area->Intersects(&geometry) && !area->Touches(&geometry);
+                })) {
+                return;
+            }
+            // ELEVAT locates natural ground or the base of a structure. An areal feature does
+            // not identify a measurement location, so only points and lines guide the terrain.
+            sampleElevation(*project(geometry, projection), *height + datumOffset, step * 1.25, samples);
+        });
+    }
+    return samples;
+}
+
+struct SurfaceAnchor {
     float x;
     float z;
     float y;
+    Material material;
 };
 
-class ChartedWater {
+class ChartedSurface {
 public:
-    explicit ChartedWater(const Bathymetry& bathymetry) {
+    ChartedSurface(const Bathymetry& bathymetry, Material material) {
         for (const auto& region : bathymetry.coverage) {
             covered_.emplace_back(*region);
         }
@@ -510,17 +605,23 @@ public:
             excluded_.emplace_back(*region);
         }
         for (const auto& region : bathymetry.land) {
-            excluded_.emplace_back(*region);
+            if (material == Material::land) {
+                surface_.emplace_back(*region);
+            } else {
+                excluded_.emplace_back(*region);
+            }
         }
-        for (const auto& region : bathymetry.depthAreas) {
-            wet_.emplace_back(*region.geometry);
+        if (material == Material::water) {
+            for (const auto& region : bathymetry.depthAreas) {
+                surface_.emplace_back(*region.geometry);
+            }
         }
     }
 
     bool contains(const Sample& sample) const {
         const OGRPoint point(sample.x, -sample.z);
         const auto intersects = [&point](const Region& region) { return region.intersects(point); };
-        return std::ranges::any_of(wet_, intersects) &&
+        return std::ranges::any_of(surface_, intersects) &&
             (covered_.empty() || std::ranges::any_of(covered_, intersects)) &&
             std::ranges::none_of(excluded_, intersects);
     }
@@ -534,7 +635,7 @@ public:
         const auto intersects = [&patch, &bounds](const Region& region) {
             return region.bounds.Intersects(bounds) && region.shape->Intersects(&patch);
         };
-        return std::ranges::any_of(wet_, contains) &&
+        return std::ranges::any_of(surface_, contains) &&
             (covered_.empty() || std::ranges::any_of(covered_, contains)) &&
             std::ranges::none_of(excluded_, intersects);
     }
@@ -555,25 +656,27 @@ private:
 
     std::vector<Region> covered_;
     std::vector<Region> excluded_;
-    std::vector<Region> wet_;
+    std::vector<Region> surface_;
 };
 
-std::vector<Sounding> soundingAnchors(const ChartedWater& domain, std::span<const Sample> samples) {
-    std::vector<Sounding> soundings;
+std::vector<SurfaceAnchor> surfaceAnchors(const ChartedSurface& domain, std::span<const Sample> samples,
+                                          Material material) {
+    std::vector<SurfaceAnchor> anchors;
     for (const auto& sample : samples) {
-        if (sample.sounding && domain.contains(sample)) {
-            soundings.push_back({static_cast<float>(sample.x), static_cast<float>(sample.z),
-                                 static_cast<float>(-sample.depth)});
+        if (sample.spot && domain.contains(sample)) {
+            const double y = material == Material::water ? -sample.value : sample.value;
+            anchors.push_back({static_cast<float>(sample.x), static_cast<float>(sample.z),
+                               static_cast<float>(y), material});
         }
     }
-    std::sort(soundings.begin(), soundings.end(), [](const Sounding& lhs, const Sounding& rhs) {
+    std::sort(anchors.begin(), anchors.end(), [](const SurfaceAnchor& lhs, const SurfaceAnchor& rhs) {
         return std::tuple(lhs.x, lhs.z, -lhs.y) < std::tuple(rhs.x, rhs.z, -rhs.y);
     });
-    const auto duplicate = [](const Sounding& lhs, const Sounding& rhs) {
+    const auto duplicate = [](const SurfaceAnchor& lhs, const SurfaceAnchor& rhs) {
         return lhs.x == rhs.x && lhs.z == rhs.z;
     };
-    soundings.erase(std::unique(soundings.begin(), soundings.end(), duplicate), soundings.end());
-    return soundings;
+    anchors.erase(std::unique(anchors.begin(), anchors.end(), duplicate), anchors.end());
+    return anchors;
 }
 
 class SampleTree {
@@ -585,29 +688,8 @@ public:
     std::optional<double> depthAt(const Grid& grid, const Masks& masks, const DepthArea& area,
                                   double x, double z) const {
         const double radius = std::clamp(22.0 * grid.step, 200.0, 600.0);
-        Candidates nearest(radius * radius);
-        search(points_.begin(), points_.end(), 0, x, z, area.depth, nearest);
-        std::sort_heap(nearest.values.begin(), nearest.end(), candidateOrder);
-
-        double weightedDepth = 0.0;
-        double totalWeight = 0.0;
-        const double smoothing = 0.25 * grid.step;
-        std::size_t used = 0;
-        for (auto candidate = nearest.values.begin(); candidate != nearest.end() && used < 8; ++candidate) {
-            if (candidate->distanceSquared < 1.0e-6) {
-                return area.depth.clamp(candidate->sample->depth);
-            }
-            if (!visible(grid, masks, x, z, *candidate)) {
-                continue;
-            }
-            const double importance = candidate->sample->sounding ? 2.0 : 1.0;
-            const double weight = importance / (candidate->distanceSquared + smoothing * smoothing);
-            weightedDepth += candidate->sample->depth * weight;
-            totalWeight += weight;
-            ++used;
-        }
-        if (totalWeight > 0.0) {
-            return area.depth.clamp(weightedDepth / totalWeight);
+        if (const auto estimate = interpolate(grid, masks, area.depth, x, z, Material::water, radius)) {
+            return area.depth.clamp(estimate->value);
         }
         if (area.depth.shallow && area.depth.deep) {
             return (*area.depth.shallow + *area.depth.deep) * 0.5;
@@ -618,15 +700,40 @@ public:
         return std::nullopt;
     }
 
+    double elevationAt(const Grid& grid, const Masks& masks, double x, double z, double shoreDistance) const {
+        const double radius = std::clamp(100.0 * grid.step, 900.0, 2500.0);
+        const auto estimate = interpolate(grid, masks, {}, x, z, Material::land, radius);
+        if (!estimate) {
+            return 0.0;
+        }
+        // Use the charted coastline as a reference as well as the measured heights.
+        // Fade toward the reference beyond the support of the land observations.
+        const double t = std::sqrt(estimate->nearestSquared) / radius;
+        const double coastWeight = std::isfinite(shoreDistance)
+            ? (shoreDistance * shoreDistance) / (shoreDistance * shoreDistance + estimate->nearestSquared)
+            : 1.0;
+        return estimate->value * coastWeight * fadeAtRadius(t);
+    }
+
 private:
+    static double fadeAtRadius(double ratio) {
+        const double t = std::clamp(ratio, 0.0, 1.0);
+        return 1.0 - t * t * (3.0 - 2.0 * t);
+    }
+
+    struct Estimate {
+        double value;
+        double nearestSquared;
+    };
+
     struct Candidate {
         const Sample* sample;
         double distanceSquared;
     };
 
     static bool candidateOrder(const Candidate& lhs, const Candidate& rhs) {
-        return std::tuple(lhs.distanceSquared, !lhs.sample->sounding, lhs.sample) <
-               std::tuple(rhs.distanceSquared, !rhs.sample->sounding, rhs.sample);
+        return std::tuple(lhs.distanceSquared, !lhs.sample->spot, lhs.sample) <
+               std::tuple(rhs.distanceSquared, !rhs.sample->spot, rhs.sample);
     }
 
     struct Candidates {
@@ -659,14 +766,48 @@ private:
         }
     };
 
+    std::optional<Estimate> interpolate(const Grid& grid, const Masks& masks, const DepthRange& range,
+                                        double x, double z, Material material, double radius) const {
+        Candidates nearest(radius * radius);
+        search(points_.begin(), points_.end(), 0, x, z, range, nearest);
+        std::sort_heap(nearest.values.begin(), nearest.end(), candidateOrder);
+
+        double weightedValue = 0.0;
+        double totalWeight = 0.0;
+        double nearestVisible = radius * radius;
+        const double smoothing = 0.25 * grid.step;
+        std::size_t used = 0;
+        for (auto candidate = nearest.values.begin(); candidate != nearest.end() && used < 8; ++candidate) {
+            if (candidate->distanceSquared < 1.0e-6) {
+                return Estimate{candidate->sample->value, 0.0};
+            }
+            if (!visible(grid, masks, x, z, *candidate, material)) {
+                continue;
+            }
+            nearestVisible = std::min(nearestVisible, candidate->distanceSquared);
+            const double importance = candidate->sample->spot ? 2.0 : 1.0;
+            double weight = importance / (candidate->distanceSquared + smoothing * smoothing);
+            if (material == Material::land) {
+                weight *= fadeAtRadius(std::sqrt(candidate->distanceSquared) / radius);
+            }
+            weightedValue += candidate->sample->value * weight;
+            totalWeight += weight;
+            ++used;
+        }
+        if (totalWeight > 0.0) {
+            return Estimate{weightedValue / totalWeight, nearestVisible};
+        }
+        return std::nullopt;
+    }
+
     static void partition(std::vector<Sample>::iterator first, std::vector<Sample>::iterator last, int axis) {
         if (last - first < 2) {
             return;
         }
         auto middle = first + (last - first) / 2;
         std::nth_element(first, middle, last, [axis](const Sample& lhs, const Sample& rhs) {
-            return std::tuple(lhs.axis(axis), lhs.axis(1 - axis), !lhs.sounding, lhs.depth) <
-                   std::tuple(rhs.axis(axis), rhs.axis(1 - axis), !rhs.sounding, rhs.depth);
+            return std::tuple(lhs.axis(axis), lhs.axis(1 - axis), !lhs.spot, lhs.value) <
+                   std::tuple(rhs.axis(axis), rhs.axis(1 - axis), !rhs.spot, rhs.value);
         });
         partition(first, middle, 1 - axis);
         partition(middle + 1, last, 1 - axis);
@@ -682,7 +823,7 @@ private:
         const double dz = z - middle->z;
         const double split = axis == 0 ? dx : dz;
         const double distanceSquared = dx * dx + dz * dz;
-        if (distanceSquared <= nearest.limit() && depth.accepts(middle->depth)) {
+        if (distanceSquared <= nearest.limit() && depth.accepts(middle->value)) {
             nearest.consider(*middle, distanceSquared);
         }
         if (split < 0.0) {
@@ -698,7 +839,8 @@ private:
         }
     }
 
-    static bool visible(const Grid& grid, const Masks& masks, double x, double z, const Candidate& candidate) {
+    static bool visible(const Grid& grid, const Masks& masks, double x, double z, const Candidate& candidate,
+                         Material material) {
         const int steps = static_cast<int>(std::ceil(2.0 * std::sqrt(candidate.distanceSquared) / grid.step));
         if (steps <= 1) {
             return true;
@@ -708,11 +850,24 @@ private:
         const double startRow = (z - grid.z0) / grid.step;
         const double columnStep = (sample.x - x) / (grid.step * steps);
         const double rowStep = (sample.z - z) / (grid.step * steps);
+        int lastColumn = static_cast<int>(std::floor(startColumn + 0.5));
+        int lastRow = static_cast<int>(std::floor(startRow + 0.5));
         for (int step = 1; step < steps; ++step) {
             const int column = static_cast<int>(std::floor(startColumn + columnStep * step + 0.5));
             const int row = static_cast<int>(std::floor(startRow + rowStep * step + 0.5));
-            if (column < 0 || row < 0 || column >= grid.width || row >= grid.height ||
-                !masks.isWater(grid.index(column, row))) {
+            if (column < 0 || row < 0 || column >= grid.width || row >= grid.height) {
+                return false;
+            }
+            const auto index = grid.index(column, row);
+            if (material == Material::land) {
+                if (!masks.isLand(index) ||
+                    (column != lastColumn && row != lastRow &&
+                     !masks.isLand(grid.index(column, lastRow)) && !masks.isLand(grid.index(lastColumn, row)))) {
+                    return false;
+                }
+                lastColumn = column;
+                lastRow = row;
+            } else if (!masks.isWater(index)) {
                 return false;
             }
         }
@@ -722,14 +877,53 @@ private:
     std::vector<Sample> points_;
 };
 
+std::vector<float> distanceToWater(const Grid& grid, const Masks& masks) {
+    std::vector<float> distance(grid.size(), std::numeric_limits<float>::infinity());
+    for (std::size_t i = 0; i < distance.size(); ++i) {
+        if (masks.isWater(i)) {
+            distance[i] = 0.0f;
+        }
+    }
+    const auto cardinal = static_cast<float>(grid.step);
+    const auto diagonal = static_cast<float>(grid.step * std::sqrt(2.0));
+    for (const int direction : {1, -1}) {
+        // Opposite passes propagate the nearby wet samples across the dry grid.
+        for (int y = 0; y < grid.height; ++y) {
+            const int row = direction > 0 ? y : grid.height - 1 - y;
+            for (int x = 0; x < grid.width; ++x) {
+                const int column = direction > 0 ? x : grid.width - 1 - x;
+                const auto index = grid.index(column, row);
+                if (!masks.isLand(index)) {
+                    continue;
+                }
+                const auto relax = [&](int otherColumn, int otherRow, float cost) {
+                    if (otherColumn >= 0 && otherColumn < grid.width && otherRow >= 0 && otherRow < grid.height) {
+                        distance[index] = std::min(distance[index],
+                            distance[grid.index(otherColumn, otherRow)] + cost);
+                    }
+                };
+                relax(column - direction, row, cardinal);
+                relax(column, row - direction, cardinal);
+                relax(column - direction, row - direction, diagonal);
+                relax(column + direction, row - direction, diagonal);
+            }
+        }
+    }
+    return distance;
+}
+
 std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Masks& masks,
-                             const SampleTree& samples) {
+                             const SampleTree& samples, const SampleTree* elevations) {
     std::vector<Node> nodes(grid.size());
+    const auto shoreDistances = elevations ? distanceToWater(grid, masks) : std::vector<float>{};
     for (int row = 0; row < grid.height; ++row) {
         for (int column = 0; column < grid.width; ++column) {
             const auto i = grid.index(column, row);
-            if (masks.cover[i] == 2) {
-                nodes[i] = {Material::land, 0.0F};
+            if (masks.isLand(i)) {
+                const auto elevation = elevations ? elevations->elevationAt(
+                    grid, masks, grid.x(column), grid.z(row), shoreDistances[i])
+                                                  : 0.0;
+                nodes[i] = {Material::land, static_cast<float>(elevation)};
             } else if (masks.isWater(i)) {
                 const auto areaIndex = static_cast<std::size_t>(masks.water[i] - 1);
                 const auto depth = samples.depthAt(grid, masks, data.depthAreas[areaIndex],
@@ -745,14 +939,13 @@ std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Mas
 
 using Face = std::array<std::uint32_t, 3>;
 
-class SoundingMesh {
+class AnchorMesh {
 public:
-    SoundingMesh(Mesh& mesh, const Grid& grid, std::span<const std::uint32_t> patchOffsets,
-                 const std::unordered_set<std::uint32_t>& coastVertices, const ChartedWater& domain)
-        : mesh_(mesh), grid_(grid), patchOffsets_(patchOffsets), coastVertices_(coastVertices),
-          domain_(domain) {}
+    AnchorMesh(Mesh& mesh, const Grid& grid, std::span<const std::uint32_t> patchOffsets,
+               const std::unordered_set<std::uint32_t>& coastVertices)
+        : mesh_(mesh), grid_(grid), patchOffsets_(patchOffsets), coastVertices_(coastVertices) {}
 
-    void insert(const Sounding& sounding) {
+    void insert(const SurfaceAnchor& sounding, const ChartedSurface& domain) {
         const auto neighborhood = surroundingPatches(sounding);
         std::optional<FaceLocation> containing;
         for (const auto patch : neighborhood.indices()) {
@@ -761,7 +954,7 @@ public:
             }
         }
         if (!containing) {
-            extendBoundary(neighborhood.indices(), sounding);
+            extendBoundary(neighborhood.indices(), sounding, domain);
             return;
         }
 
@@ -828,7 +1021,7 @@ private:
         Face face;
     };
 
-    Neighborhood surroundingPatches(const Sounding& sounding) const {
+    Neighborhood surroundingPatches(const SurfaceAnchor& sounding) const {
         const int column = static_cast<int>(std::floor((sounding.x - grid_.x0) / grid_.step));
         const int row = static_cast<int>(std::floor((sounding.z - grid_.z0) / grid_.step));
         Neighborhood neighborhood;
@@ -842,18 +1035,19 @@ private:
         return neighborhood;
     }
 
-    Sounding position(std::uint32_t index) const {
+    SurfaceAnchor position(std::uint32_t index) const {
         const auto& vertex = mesh_.vertices[index];
-        return {vertex.x, vertex.z, vertex.y};
+        return {vertex.x, vertex.z, vertex.y,
+                vertex.material == materialCode(VertexMaterial::water) ? Material::water : Material::land};
     }
 
-    static double side(const Sounding& a, const Sounding& b, const Sounding& point) {
+    static double side(const SurfaceAnchor& a, const SurfaceAnchor& b, const SurfaceAnchor& point) {
         const double x = a.x;
         const double z = a.z;
         return (b.z - z) * (point.x - x) - (b.x - x) * (point.z - z);
     }
 
-    double side(std::uint32_t start, std::uint32_t end, const Sounding& point) const {
+    double side(std::uint32_t start, std::uint32_t end, const SurfaceAnchor& point) const {
         return side(position(start), position(end), point);
     }
 
@@ -877,10 +1071,10 @@ private:
         return false;
     }
 
-    std::optional<FaceLocation> containingFace(std::size_t patch, const Sounding& sounding) const {
+    std::optional<FaceLocation> containingFace(std::size_t patch, const SurfaceAnchor& sounding) const {
         std::optional<FaceLocation> result;
         visitFaces(patch, [&](std::size_t index, const Face& face) {
-            if (mesh_.vertices[face[0]].material == 0.0F &&
+            if (mesh_.vertices[face[0]].material == materialCode(sounding.material) &&
                 side(face[0], face[1], sounding) >= 0.0 &&
                 side(face[1], face[2], sounding) >= 0.0 &&
                 side(face[2], face[0], sounding) >= 0.0) {
@@ -902,17 +1096,17 @@ private:
         return entry->second;
     }
 
-    std::uint32_t appendVertex(const Sounding& sounding) {
+    std::uint32_t appendVertex(const SurfaceAnchor& sounding) {
         const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
-        mesh_.vertices.push_back({sounding.x, sounding.y, sounding.z, 0, 0, 0, 0});
+        mesh_.vertices.push_back({sounding.x, sounding.y, sounding.z, 0, 0, 0, materialCode(sounding.material)});
         return index;
     }
 
-    using PlanarFace = std::array<Sounding, 3>;
+    using PlanarFace = std::array<SurfaceAnchor, 3>;
 
     static bool separated(const PlanarFace& boundary, const PlanarFace& other) {
         for (std::size_t i = 0; i < boundary.size(); ++i) {
-            if (std::ranges::all_of(other, [&](const Sounding& point) {
+            if (std::ranges::all_of(other, [&](const SurfaceAnchor& point) {
                     return side(boundary[i], boundary[(i + 1) % boundary.size()], point) <= 0.0;
                 })) {
                 return true;
@@ -921,7 +1115,7 @@ private:
         return false;
     }
 
-    static bool edgeContains(const Sounding& a, const Sounding& b, const Sounding& point) {
+    static bool edgeContains(const SurfaceAnchor& a, const SurfaceAnchor& b, const SurfaceAnchor& point) {
         if (side(a, b, point) != 0.0) {
             return false;
         }
@@ -946,7 +1140,8 @@ private:
         return true;
     }
 
-    void extendBoundary(std::span<const std::size_t> patches, const Sounding& sounding) {
+    void extendBoundary(std::span<const std::size_t> patches, const SurfaceAnchor& sounding,
+                        const ChartedSurface& domain) {
         struct Edge {
             std::uint32_t a;
             std::uint32_t b;
@@ -958,7 +1153,7 @@ private:
         for (const auto patch : patches) {
             visitFaces(patch, [&](std::size_t, const Face& face) {
                 neighbors.push_back({position(face[0]), position(face[1]), position(face[2])});
-                if (mesh_.vertices[face[0]].material == 0.0F) {
+                if (mesh_.vertices[face[0]].material == materialCode(sounding.material)) {
                     for (std::size_t i = 0; i < face.size(); ++i) {
                         const auto a = face[i];
                         const auto b = face[(i + 1) % face.size()];
@@ -972,9 +1167,8 @@ private:
             });
         }
 
-        // Raster sampling can leave a margin between the last grid row and
-        // the vector coverage boundary. Only extend a nearby open edge into
-        // vector-confirmed water, without overlapping any existing face.
+        // Raster sampling can leave a margin between the last grid row and the vector coverage
+        // boundary. Extend only within the charted surface, without overlapping existing faces.
         const Edge* best = nullptr;
         double bestDistance = grid_.step;
         const double limit = grid_.step * 1.5;
@@ -1013,7 +1207,7 @@ private:
             ring.closeRings();
             OGRPolygon polygon;
             polygon.addRing(&ring);
-            if (domain_.contains(polygon)) {
+            if (domain.contains(polygon)) {
                 best = &edge;
                 bestDistance = distance;
             }
@@ -1063,7 +1257,6 @@ private:
     Grid grid_;
     std::span<const std::uint32_t> patchOffsets_;
     const std::unordered_set<std::uint32_t>& coastVertices_;
-    const ChartedWater& domain_;
     std::unordered_map<std::size_t, std::vector<Face>> changedPatches_;
 };
 
@@ -1075,7 +1268,8 @@ public:
         mesh_.indices.reserve(grid.size() * 6);
     }
 
-    Mesh triangulate(std::span<const Sounding> soundings, const ChartedWater& domain) {
+    Mesh triangulate(std::span<const SurfaceAnchor> soundings, const ChartedSurface& water,
+                     std::span<const SurfaceAnchor> elevations, const ChartedSurface& land) {
         std::vector<std::uint32_t> patchOffsets;
         patchOffsets.reserve(grid_.size());
         for (int row = 0; row < grid_.height - 1; ++row) {
@@ -1093,8 +1287,8 @@ public:
             throw std::runtime_error("No charted seabed survived terrain sampling. Try a finer --grid-m.");
         }
         patchOffsets.push_back(static_cast<std::uint32_t>(mesh_.indices.size()));
-        if (!soundings.empty()) {
-            placeSoundings(soundings, patchOffsets, domain);
+        if (!soundings.empty() || !elevations.empty()) {
+            placeAnchors(soundings, water, elevations, land, patchOffsets);
         }
         computeNormals();
         return std::move(mesh_);
@@ -1103,24 +1297,28 @@ public:
 private:
     using Triangle = std::array<std::size_t, 3>;
 
-    void placeSoundings(std::span<const Sounding> soundings, std::span<const std::uint32_t> patchOffsets,
-                        const ChartedWater& domain) {
+    void placeAnchors(std::span<const SurfaceAnchor> soundings, const ChartedSurface& water,
+                      std::span<const SurfaceAnchor> elevations, const ChartedSurface& land,
+                      std::span<const std::uint32_t> patchOffsets) {
         std::unordered_set<std::uint32_t> coastline;
-        coastline.reserve(coastVertices_.size());
+        coastline.reserve(coastVertices_.size() * 2);
         for (const auto& edge : coastVertices_) {
             coastline.insert(edge.second[0]);
+            coastline.insert(edge.second[1]);
         }
-        SoundingMesh anchored(mesh_, grid_, patchOffsets, coastline, domain);
+        AnchorMesh anchored(mesh_, grid_, patchOffsets, coastline);
         for (const auto& sounding : soundings) {
-            anchored.insert(sounding);
+            anchored.insert(sounding, water);
+        }
+        for (const auto& elevation : elevations) {
+            anchored.insert(elevation, land);
         }
         anchored.replaceIndices();
     }
 
     std::uint32_t vertex(double x, float y, double z, Material material) {
         const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
-        const float materialCode = material == Material::land ? 1.0F : 0.0F;
-        mesh_.vertices.push_back({static_cast<float>(x), y, static_cast<float>(z), 0, 0, 0, materialCode});
+        mesh_.vertices.push_back({static_cast<float>(x), y, static_cast<float>(z), 0, 0, 0, materialCode(material)});
         return index;
     }
 
@@ -1229,9 +1427,12 @@ private:
 
 } // namespace
 
-Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters) {
+Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters, double elevationOffsetMeters) {
     if (!std::isfinite(gridMeters) || gridMeters < minGridMeters || gridMeters > maxGridMeters) {
         throw std::runtime_error("Terrain grid spacing must be between 2 and 500 meters");
+    }
+    if (!std::isfinite(elevationOffsetMeters)) {
+        throw std::runtime_error("Elevation datum offset must be a finite number of meters");
     }
     GDALAllRegister();
     const auto dataset = openCell(cell);
@@ -1240,11 +1441,23 @@ Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters) {
     const auto grid = createGrid(bathymetry, gridMeters);
     const auto masks = rasterize(bathymetry, grid);
     auto samplesRead = readSamples(*dataset, *projection, gridMeters);
-    const ChartedWater domain(bathymetry);
-    const auto soundings = soundingAnchors(domain, samplesRead);
+    const ChartedSurface water(bathymetry, Material::water);
+    const auto soundings = surfaceAnchors(water, samplesRead, Material::water);
     const SampleTree samples(std::move(samplesRead));
-    const auto nodes = sampleGrid(bathymetry, grid, masks, samples);
-    return Surface(grid, nodes).triangulate(soundings, domain);
+
+    const ChartedSurface land(bathymetry, Material::land);
+    auto elevationSamples = readLandSamples(*dataset, *projection, gridMeters, elevationOffsetMeters);
+    std::erase_if(elevationSamples, [&](const Sample& sample) { return !land.contains(sample); });
+    const auto elevationAnchors = surfaceAnchors(land, elevationSamples, Material::land);
+    std::optional<SampleTree> elevations;
+    if (!elevationSamples.empty()) {
+        elevations.emplace(std::move(elevationSamples));
+    }
+
+    const auto nodes = sampleGrid(bathymetry, grid, masks, samples, elevations ? &*elevations : nullptr);
+    auto mesh = Surface(grid, nodes).triangulate(soundings, water, elevationAnchors, land);
+    appendChartFeatures(*dataset, *projection, mesh, gridMeters, elevationOffsetMeters);
+    return mesh;
 }
 
 } // namespace harbor

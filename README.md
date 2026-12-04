@@ -57,10 +57,15 @@ without opening a window. `--help` lists all options.
 GDAL reads the cell into a local metre-based azimuthal equidistant projection.
 The terrain builder uses charted soundings (`SOUNDG`) and depth contours
 (`DEPCNT`) to estimate elevations inside depth and dredged areas
-(`DEPARE` and `DRGARE`). Land polygons and chart coverage define the domain.
-A spatial index limits interpolation to nearby soundings and contour samples.
-The grid masks block samples across land or uncharted areas and constrain
-estimates to charted depth bands. Land is a flat reference surface.
+(`DEPARE` and `DRGARE`). Land polygons, chart coverage, and unsurveyed areas
+define where the seabed is drawn.
+Within the wet surface, sounding points are inserted at their charted positions
+and signed depths. If several soundings occupy the same position, the shoalest
+value takes priority. A spatial index limits interpolation between observations
+to nearby soundings and contour samples. Grid masks block samples across land
+or uncharted areas and constrain estimates to charted depth bands. Land is a
+flat reference surface. Depths on wrecks, rocks, and obstructions describe
+clearance over individual objects.
 The shader lights the terrain normals from a low angle. Depth tinting and
 contours are optional, so the monochrome mode isolates the shape of the seafloor.
 Underwater mode adds a waterline at chart datum and softens distant terrain

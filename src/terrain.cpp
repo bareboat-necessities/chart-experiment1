@@ -13,6 +13,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <cpl_error.h>
@@ -146,8 +147,8 @@ std::optional<double> field(const OGRFeature& feature, const char* name) {
 
 Dataset openCell(const std::filesystem::path& cell) {
     constexpr std::array<const char*, 2> drivers{"S57", nullptr};
-    constexpr std::array<const char*, 4> options{
-        "UPDATES=APPLY", "SPLIT_MULTIPOINT=OFF", "PRESERVE_EMPTY_NUMBERS=OFF", nullptr
+    constexpr std::array<const char*, 5> options{
+        "UPDATES=APPLY", "SPLIT_MULTIPOINT=OFF", "PRESERVE_EMPTY_NUMBERS=OFF", "LIST_AS_STRING=OFF", nullptr
     };
     auto* dataset = static_cast<GDALDataset*>(GDALOpenEx(cell.c_str(), GDAL_OF_VECTOR | GDAL_OF_VERBOSE_ERROR,
                                                          drivers.data(), options.data(), nullptr));
@@ -228,6 +229,11 @@ Bathymetry readBathymetry(GDALDataset& dataset, OGRCoordinateTransformation& pro
         if (category == 1.0) {
             result.coverage.push_back(project(geometry, projection));
         } else if (category == 2.0) {
+            result.exclusions.push_back(project(geometry, projection));
+        }
+    });
+    visitFeatures(dataset, "UNSARE", [&](const OGRFeature&, const OGRGeometry& geometry) {
+        if (isPolygonal(geometry)) {
             result.exclusions.push_back(project(geometry, projection));
         }
     });
@@ -467,7 +473,17 @@ void sampleContour(const OGRGeometry& geometry, double depth, double spacing, st
 
 std::vector<Sample> readSamples(GDALDataset& dataset, OGRCoordinateTransformation& projection, double step) {
     std::vector<Sample> samples;
-    visitFeatures(dataset, "SOUNDG", [&](const OGRFeature&, const OGRGeometry& geometry) {
+    visitFeatures(dataset, "SOUNDG", [&](const OGRFeature& feature, const OGRGeometry& geometry) {
+        const int quality = feature.GetFieldIndex("QUASOU");
+        if (quality >= 0 && feature.IsFieldSetAndNotNull(quality)) {
+            const auto* values = feature.GetFieldAsStringList(quality);
+            for (; values && *values; ++values) {
+                const std::string_view code = *values;
+                if (code == "2" || code == "5") { // Depth unknown or no bottom found.
+                    return;
+                }
+            }
+        }
         sampleSoundings(*project(geometry, projection), samples);
     });
     visitFeatures(dataset, "DEPCNT", [&](const OGRFeature& feature, const OGRGeometry& geometry) {
@@ -476,6 +492,88 @@ std::vector<Sample> readSamples(GDALDataset& dataset, OGRCoordinateTransformatio
         }
     });
     return samples;
+}
+
+struct Sounding {
+    float x;
+    float z;
+    float y;
+};
+
+class ChartedWater {
+public:
+    explicit ChartedWater(const Bathymetry& bathymetry) {
+        for (const auto& region : bathymetry.coverage) {
+            covered_.emplace_back(*region);
+        }
+        for (const auto& region : bathymetry.exclusions) {
+            excluded_.emplace_back(*region);
+        }
+        for (const auto& region : bathymetry.land) {
+            excluded_.emplace_back(*region);
+        }
+        for (const auto& region : bathymetry.depthAreas) {
+            wet_.emplace_back(*region.geometry);
+        }
+    }
+
+    bool contains(const Sample& sample) const {
+        const OGRPoint point(sample.x, -sample.z);
+        const auto intersects = [&point](const Region& region) { return region.intersects(point); };
+        return std::ranges::any_of(wet_, intersects) &&
+            (covered_.empty() || std::ranges::any_of(covered_, intersects)) &&
+            std::ranges::none_of(excluded_, intersects);
+    }
+
+    bool contains(const OGRPolygon& patch) const {
+        OGREnvelope bounds;
+        patch.getEnvelope(&bounds);
+        const auto contains = [&patch, &bounds](const Region& region) {
+            return region.bounds.Contains(bounds) && region.shape->Contains(&patch);
+        };
+        const auto intersects = [&patch, &bounds](const Region& region) {
+            return region.bounds.Intersects(bounds) && region.shape->Intersects(&patch);
+        };
+        return std::ranges::any_of(wet_, contains) &&
+            (covered_.empty() || std::ranges::any_of(covered_, contains)) &&
+            std::ranges::none_of(excluded_, intersects);
+    }
+
+private:
+    struct Region {
+        explicit Region(const OGRGeometry& geometry) : shape(&geometry) { geometry.getEnvelope(&bounds); }
+
+        bool intersects(const OGRPoint& point) const {
+            return point.getX() >= bounds.MinX && point.getX() <= bounds.MaxX &&
+                point.getY() >= bounds.MinY && point.getY() <= bounds.MaxY &&
+                shape->Intersects(&point);
+        }
+
+        const OGRGeometry* shape;
+        OGREnvelope bounds;
+    };
+
+    std::vector<Region> covered_;
+    std::vector<Region> excluded_;
+    std::vector<Region> wet_;
+};
+
+std::vector<Sounding> soundingAnchors(const ChartedWater& domain, std::span<const Sample> samples) {
+    std::vector<Sounding> soundings;
+    for (const auto& sample : samples) {
+        if (sample.sounding && domain.contains(sample)) {
+            soundings.push_back({static_cast<float>(sample.x), static_cast<float>(sample.z),
+                                 static_cast<float>(-sample.depth)});
+        }
+    }
+    std::sort(soundings.begin(), soundings.end(), [](const Sounding& lhs, const Sounding& rhs) {
+        return std::tuple(lhs.x, lhs.z, -lhs.y) < std::tuple(rhs.x, rhs.z, -rhs.y);
+    });
+    const auto duplicate = [](const Sounding& lhs, const Sounding& rhs) {
+        return lhs.x == rhs.x && lhs.z == rhs.z;
+    };
+    soundings.erase(std::unique(soundings.begin(), soundings.end(), duplicate), soundings.end());
+    return soundings;
 }
 
 class SampleTree {
@@ -645,6 +743,330 @@ std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Mas
     return nodes;
 }
 
+using Face = std::array<std::uint32_t, 3>;
+
+class SoundingMesh {
+public:
+    SoundingMesh(Mesh& mesh, const Grid& grid, std::span<const std::uint32_t> patchOffsets,
+                 const std::unordered_set<std::uint32_t>& coastVertices, const ChartedWater& domain)
+        : mesh_(mesh), grid_(grid), patchOffsets_(patchOffsets), coastVertices_(coastVertices),
+          domain_(domain) {}
+
+    void insert(const Sounding& sounding) {
+        const auto neighborhood = surroundingPatches(sounding);
+        std::optional<FaceLocation> containing;
+        for (const auto patch : neighborhood.indices()) {
+            if (!containing) {
+                containing = containingFace(patch, sounding);
+            }
+        }
+        if (!containing) {
+            extendBoundary(neighborhood.indices(), sounding);
+            return;
+        }
+
+        const Face face = containing->face;
+        for (const auto index : face) {
+            auto& vertex = mesh_.vertices[index];
+            if (vertex.x == sounding.x && vertex.z == sounding.z) {
+                if (!coastVertices_.contains(index)) {
+                    vertex.y = sounding.y;
+                }
+                return;
+            }
+        }
+
+        for (std::size_t i = 0; i < face.size(); ++i) {
+            const auto a = face[i];
+            const auto b = face[(i + 1) % face.size()];
+            if (side(a, b, sounding) == 0.0) {
+                if (!(coastVertices_.contains(a) && coastVertices_.contains(b))) {
+                    splitEdge(neighborhood.indices(), a, b, appendVertex(sounding));
+                }
+                return;
+            }
+        }
+
+        auto& patch = editPatch(containing->patch);
+        const auto center = appendVertex(sounding);
+        patch[containing->index] = {face[0], face[1], center};
+        patch.push_back({face[1], face[2], center});
+        patch.push_back({face[2], face[0], center});
+    }
+
+    void replaceIndices() {
+        if (changedPatches_.empty()) {
+            return;
+        }
+        std::vector<std::uint32_t> indices;
+        indices.reserve(mesh_.indices.size());
+        for (std::size_t patch = 0; patch + 1 < patchOffsets_.size(); ++patch) {
+            const auto edit = changedPatches_.find(patch);
+            if (edit != changedPatches_.end()) {
+                for (const auto& face : edit->second) {
+                    indices.insert(indices.end(), face.begin(), face.end());
+                }
+            } else {
+                indices.insert(indices.end(), mesh_.indices.begin() + patchOffsets_[patch],
+                               mesh_.indices.begin() + patchOffsets_[patch + 1]);
+            }
+        }
+        mesh_.indices.swap(indices);
+    }
+
+private:
+    struct Neighborhood {
+        std::array<std::size_t, 25> patches{};
+        std::size_t size = 0;
+
+        std::span<const std::size_t> indices() const { return {patches.data(), size}; }
+    };
+
+    struct FaceLocation {
+        std::size_t patch;
+        std::size_t index;
+        Face face;
+    };
+
+    Neighborhood surroundingPatches(const Sounding& sounding) const {
+        const int column = static_cast<int>(std::floor((sounding.x - grid_.x0) / grid_.step));
+        const int row = static_cast<int>(std::floor((sounding.z - grid_.z0) / grid_.step));
+        Neighborhood neighborhood;
+        for (int z = std::max(0, row - 2); z <= std::min(grid_.height - 2, row + 2); ++z) {
+            for (int x = std::max(0, column - 2); x <= std::min(grid_.width - 2, column + 2); ++x) {
+                neighborhood.patches[neighborhood.size++] =
+                    static_cast<std::size_t>(z) * static_cast<std::size_t>(grid_.width - 1) +
+                    static_cast<std::size_t>(x);
+            }
+        }
+        return neighborhood;
+    }
+
+    Sounding position(std::uint32_t index) const {
+        const auto& vertex = mesh_.vertices[index];
+        return {vertex.x, vertex.z, vertex.y};
+    }
+
+    static double side(const Sounding& a, const Sounding& b, const Sounding& point) {
+        const double x = a.x;
+        const double z = a.z;
+        return (b.z - z) * (point.x - x) - (b.x - x) * (point.z - z);
+    }
+
+    double side(std::uint32_t start, std::uint32_t end, const Sounding& point) const {
+        return side(position(start), position(end), point);
+    }
+
+    template<class Visit>
+    bool visitFaces(std::size_t patch, Visit visit) const {
+        const auto edit = changedPatches_.find(patch);
+        if (edit != changedPatches_.end()) {
+            for (std::size_t i = 0; i < edit->second.size(); ++i) {
+                if (visit(i, edit->second[i])) {
+                    return true;
+                }
+            }
+        } else {
+            std::size_t index = 0;
+            for (auto i = patchOffsets_[patch]; i < patchOffsets_[patch + 1]; i += 3) {
+                if (visit(index++, Face{mesh_.indices[i], mesh_.indices[i + 1], mesh_.indices[i + 2]})) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    std::optional<FaceLocation> containingFace(std::size_t patch, const Sounding& sounding) const {
+        std::optional<FaceLocation> result;
+        visitFaces(patch, [&](std::size_t index, const Face& face) {
+            if (mesh_.vertices[face[0]].material == 0.0F &&
+                side(face[0], face[1], sounding) >= 0.0 &&
+                side(face[1], face[2], sounding) >= 0.0 &&
+                side(face[2], face[0], sounding) >= 0.0) {
+                result = FaceLocation{patch, index, face};
+                return true;
+            }
+            return false;
+        });
+        return result;
+    }
+
+    std::vector<Face>& editPatch(std::size_t patch) {
+        auto [entry, inserted] = changedPatches_.try_emplace(patch);
+        if (inserted) {
+            for (auto i = patchOffsets_[patch]; i < patchOffsets_[patch + 1]; i += 3) {
+                entry->second.push_back({mesh_.indices[i], mesh_.indices[i + 1], mesh_.indices[i + 2]});
+            }
+        }
+        return entry->second;
+    }
+
+    std::uint32_t appendVertex(const Sounding& sounding) {
+        const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
+        mesh_.vertices.push_back({sounding.x, sounding.y, sounding.z, 0, 0, 0, 0});
+        return index;
+    }
+
+    using PlanarFace = std::array<Sounding, 3>;
+
+    static bool separated(const PlanarFace& boundary, const PlanarFace& other) {
+        for (std::size_t i = 0; i < boundary.size(); ++i) {
+            if (std::ranges::all_of(other, [&](const Sounding& point) {
+                    return side(boundary[i], boundary[(i + 1) % boundary.size()], point) <= 0.0;
+                })) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool edgeContains(const Sounding& a, const Sounding& b, const Sounding& point) {
+        if (side(a, b, point) != 0.0) {
+            return false;
+        }
+        const double x = point.x;
+        const double z = point.z;
+        return (x - a.x) * (x - b.x) + (z - a.z) * (z - b.z) < 0.0;
+    }
+
+    static bool compatible(const PlanarFace& patch, const PlanarFace& other) {
+        if (!separated(patch, other) && !separated(other, patch)) {
+            return false;
+        }
+        // The first edge is already present. On the two new edges and at the
+        // new vertex, reject contacts that would create T-junctions.
+        for (std::size_t i = 0; i < other.size(); ++i) {
+            if (edgeContains(patch[1], patch[2], other[i]) ||
+                edgeContains(patch[2], patch[0], other[i]) ||
+                edgeContains(other[i], other[(i + 1) % other.size()], patch[2])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void extendBoundary(std::span<const std::size_t> patches, const Sounding& sounding) {
+        struct Edge {
+            std::uint32_t a;
+            std::uint32_t b;
+            std::size_t patch;
+            int count;
+        };
+        std::unordered_map<std::uint64_t, Edge> edges;
+        std::vector<PlanarFace> neighbors;
+        for (const auto patch : patches) {
+            visitFaces(patch, [&](std::size_t, const Face& face) {
+                neighbors.push_back({position(face[0]), position(face[1]), position(face[2])});
+                if (mesh_.vertices[face[0]].material == 0.0F) {
+                    for (std::size_t i = 0; i < face.size(); ++i) {
+                        const auto a = face[i];
+                        const auto b = face[(i + 1) % face.size()];
+                        const auto [lower, upper] = std::minmax(a, b);
+                        const auto key = (static_cast<std::uint64_t>(lower) << 32) | upper;
+                        auto [existing, inserted] = edges.try_emplace(key, Edge{a, b, patch, 0});
+                        ++existing->second.count;
+                    }
+                }
+                return false;
+            });
+        }
+
+        // Raster sampling can leave a margin between the last grid row and
+        // the vector coverage boundary. Only extend a nearby open edge into
+        // vector-confirmed water, without overlapping any existing face.
+        const Edge* best = nullptr;
+        double bestDistance = grid_.step;
+        const double limit = grid_.step * 1.5;
+        for (const auto& [key, edge] : edges) {
+            if (edge.count != 1 || (coastVertices_.contains(edge.a) && coastVertices_.contains(edge.b))) {
+                continue;
+            }
+            const auto a = position(edge.a);
+            const auto b = position(edge.b);
+            const double ax = a.x;
+            const double az = a.z;
+            const double bx = b.x;
+            const double bz = b.z;
+            const double outside = -side(a, b, sounding);
+            if (outside <= 0.0 ||
+                std::hypot(sounding.x - ax, sounding.z - az) > limit ||
+                std::hypot(sounding.x - bx, sounding.z - bz) > limit) {
+                continue;
+            }
+            const double distance = outside / std::hypot(bx - ax, bz - az);
+            if (distance > bestDistance ||
+                (distance == bestDistance && best &&
+                 std::tuple(edge.a, edge.b) >= std::tuple(best->a, best->b))) {
+                continue;
+            }
+            const PlanarFace triangle{b, a, sounding};
+            if (!std::ranges::all_of(neighbors, [&](const PlanarFace& neighbor) {
+                    return compatible(triangle, neighbor);
+                })) {
+                continue;
+            }
+            OGRLinearRing ring;
+            for (const auto& point : triangle) {
+                ring.addPoint(point.x, -point.z);
+            }
+            ring.closeRings();
+            OGRPolygon polygon;
+            polygon.addRing(&ring);
+            if (domain_.contains(polygon)) {
+                best = &edge;
+                bestDistance = distance;
+            }
+        }
+        if (best) {
+            editPatch(best->patch).push_back({best->b, best->a, appendVertex(sounding)});
+        }
+    }
+
+    void splitEdge(std::span<const std::size_t> patches, std::uint32_t a, std::uint32_t b,
+                   std::uint32_t mid) {
+        struct EdgeLocation {
+            FaceLocation face;
+            std::size_t corner;
+        };
+        std::array<EdgeLocation, 2> incidences{};
+        std::size_t count = 0;
+        for (const auto patch : patches) {
+            visitFaces(patch, [&](std::size_t i, const Face& face) {
+                for (std::size_t j = 0; j < face.size(); ++j) {
+                    const auto start = face[j];
+                    const auto end = face[(j + 1) % face.size()];
+                    if ((start == a && end == b) || (start == b && end == a)) {
+                        incidences[count++] = {{patch, i, face}, j};
+                        break;
+                    }
+                }
+                return count == incidences.size();
+            });
+            if (count == incidences.size()) {
+                break;
+            }
+        }
+        for (const auto& incidence : std::span(incidences).first(count)) {
+            const auto& [patch, i, face] = incidence.face;
+            const auto j = incidence.corner;
+            const auto start = face[j];
+            const auto end = face[(j + 1) % face.size()];
+            const auto opposite = face[(j + 2) % face.size()];
+            auto& edit = editPatch(patch);
+            edit[i] = {start, mid, opposite};
+            edit.push_back({mid, end, opposite});
+        }
+    }
+
+    Mesh& mesh_;
+    Grid grid_;
+    std::span<const std::uint32_t> patchOffsets_;
+    const std::unordered_set<std::uint32_t>& coastVertices_;
+    const ChartedWater& domain_;
+    std::unordered_map<std::size_t, std::vector<Face>> changedPatches_;
+};
+
 class Surface {
 public:
     Surface(const Grid& grid, std::span<const Node> nodes)
@@ -653,9 +1075,12 @@ public:
         mesh_.indices.reserve(grid.size() * 6);
     }
 
-    Mesh triangulate() {
+    Mesh triangulate(std::span<const Sounding> soundings, const ChartedWater& domain) {
+        std::vector<std::uint32_t> patchOffsets;
+        patchOffsets.reserve(grid_.size());
         for (int row = 0; row < grid_.height - 1; ++row) {
             for (int column = 0; column < grid_.width - 1; ++column) {
+                patchOffsets.push_back(static_cast<std::uint32_t>(mesh_.indices.size()));
                 const auto northwest = grid_.index(column, row);
                 const auto northeast = grid_.index(column + 1, row);
                 const auto southwest = grid_.index(column, row + 1);
@@ -667,12 +1092,30 @@ public:
         if (!hasWater_) {
             throw std::runtime_error("No charted seabed survived terrain sampling. Try a finer --grid-m.");
         }
+        patchOffsets.push_back(static_cast<std::uint32_t>(mesh_.indices.size()));
+        if (!soundings.empty()) {
+            placeSoundings(soundings, patchOffsets, domain);
+        }
         computeNormals();
         return std::move(mesh_);
     }
 
 private:
     using Triangle = std::array<std::size_t, 3>;
+
+    void placeSoundings(std::span<const Sounding> soundings, std::span<const std::uint32_t> patchOffsets,
+                        const ChartedWater& domain) {
+        std::unordered_set<std::uint32_t> coastline;
+        coastline.reserve(coastVertices_.size());
+        for (const auto& edge : coastVertices_) {
+            coastline.insert(edge.second[0]);
+        }
+        SoundingMesh anchored(mesh_, grid_, patchOffsets, coastline, domain);
+        for (const auto& sounding : soundings) {
+            anchored.insert(sounding);
+        }
+        anchored.replaceIndices();
+    }
 
     std::uint32_t vertex(double x, float y, double z, Material material) {
         const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
@@ -749,15 +1192,15 @@ private:
             auto& a = mesh_.vertices[mesh_.indices[i]];
             auto& b = mesh_.vertices[mesh_.indices[i + 1]];
             auto& c = mesh_.vertices[mesh_.indices[i + 2]];
-            const float bx = b.x - a.x;
-            const float by = b.y - a.y;
-            const float bz = b.z - a.z;
-            const float cx = c.x - a.x;
-            const float cy = c.y - a.y;
-            const float cz = c.z - a.z;
-            const float nx = by * cz - bz * cy;
-            const float ny = bz * cx - bx * cz;
-            const float nz = bx * cy - by * cx;
+            const double bx = b.x - static_cast<double>(a.x);
+            const double by = b.y - static_cast<double>(a.y);
+            const double bz = b.z - static_cast<double>(a.z);
+            const double cx = c.x - static_cast<double>(a.x);
+            const double cy = c.y - static_cast<double>(a.y);
+            const double cz = c.z - static_cast<double>(a.z);
+            const float nx = static_cast<float>(by * cz - bz * cy);
+            const float ny = static_cast<float>(bz * cx - bx * cz);
+            const float nz = static_cast<float>(bx * cy - by * cx);
             for (auto* target : {&a, &b, &c}) {
                 target->nx += nx;
                 target->ny += ny;
@@ -796,9 +1239,12 @@ Mesh buildTerrain(const std::filesystem::path& cell, double gridMeters) {
     const auto bathymetry = readBathymetry(*dataset, *projection);
     const auto grid = createGrid(bathymetry, gridMeters);
     const auto masks = rasterize(bathymetry, grid);
-    const SampleTree samples(readSamples(*dataset, *projection, gridMeters));
+    auto samplesRead = readSamples(*dataset, *projection, gridMeters);
+    const ChartedWater domain(bathymetry);
+    const auto soundings = soundingAnchors(domain, samplesRead);
+    const SampleTree samples(std::move(samplesRead));
     const auto nodes = sampleGrid(bathymetry, grid, masks, samples);
-    return Surface(grid, nodes).triangulate();
+    return Surface(grid, nodes).triangulate(soundings, domain);
 }
 
 } // namespace harbor

@@ -59,4 +59,8 @@ if(BUILD_TESTING)
     harbor_target(harbor-cache-test)
     add_test(NAME mesh-cache COMMAND harbor-cache-test)
     add_test(NAME command-help COMMAND harbor-flyover --help)
+
+    add_executable(harbor-sounding-test tests/sounding_test.cpp)
+    target_link_libraries(harbor-sounding-test PRIVATE harbor-terrain GDAL::GDAL)
+    harbor_target(harbor-sounding-test)
 endif()

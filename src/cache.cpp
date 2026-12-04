@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 // Bump this when either the encoding or terrain generation changes. The tag is
 // also included in the fingerprint so differently versioned viewers can coexist.
-constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '1'};
+constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
 constexpr std::size_t fingerprintLength = 16;
 constexpr std::size_t vertexCountOffset = formatTag.size() + fingerprintLength;
 constexpr std::size_t indexCountOffset = vertexCountOffset + sizeof(std::uint32_t);

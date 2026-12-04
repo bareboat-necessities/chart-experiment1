@@ -27,6 +27,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/download-demo.sh
+          build/harbor-sounding-test data/ENC_ROOT/US5BOSCD/US5BOSCD.000
           export XDG_CACHE_HOME="$RUNNER_TEMP/enc-cache"
           build/harbor-flyover --prepare | tee cold-cache.log
           build/harbor-flyover --prepare | tee warm-cache.log

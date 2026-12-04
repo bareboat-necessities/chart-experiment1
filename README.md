@@ -1,8 +1,9 @@
 # Harbor Flyover
 
-A C++20 Linux viewer that turns one NOAA S-57 Electronic Navigational Chart
-(ENC) into a 3D seafloor. The demo covers President Roads and Boston Inner
-Harbor using NOAA cell [US5BOSCD](https://www.charts.noaa.gov/ENCs/US5BOSCD.zip).
+A C++20 Linux viewer that turns an S-57 Electronic Navigational Chart
+(ENC) cell into a 3D seafloor. The default NOAA demo covers President Roads
+and Boston Inner Harbor using cell [US5BOSCD](https://www.charts.noaa.gov/ENCs/US5BOSCD.zip).
+New York Harbor examples are listed below.
 The viewer starts on a submerged flyover with the water surface overhead.
 Take over with the keyboard and mouse, or switch to a view from above.
 
@@ -24,8 +25,34 @@ Use a Linux desktop session with a Vulkan-capable driver. For a software Vulkan
 driver on Debian or Ubuntu, install `mesa-vulkan-drivers`. The build embeds the
 compiled shaders in the executable.
 
-To use another local harbor cell, pass its `.000` file and leave any numbered
-updates beside it. GDAL applies those updates when reading the cell.
+### New York Harbor
+
+The NOAA downloader accepts a cell ID. Download a cell, then pass its base
+file to the viewer. The same `data/ENC_ROOT` can hold several cells.
+
+```sh
+bash scripts/download-demo.sh --cell US5NYCDG
+./build/harbor-flyover --style depth data/ENC_ROOT/US5NYCDG/US5NYCDG.000
+
+bash scripts/download-demo.sh --cell US4NY1AQ
+./build/harbor-flyover --style depth --grid-m 40 data/ENC_ROOT/US4NY1AQ/US4NY1AQ.000
+```
+
+| NOAA cell | Area | Grid spacing |
+| --- | --- | ---: |
+| `US5NYCDG` | Eastern Upper Bay and the Hudson and East River entrances | 12 m |
+| `US5NYCDF` | Western Upper Bay, Liberty Island, and the Hudson and Hackensack Rivers | 12 m |
+| `US5NYCCF` | The Narrows and northern Lower Bay | 12 m |
+| `US5NYCAG` | Southern Lower Bay and Sandy Hook Bay | 12 m |
+| `US4NY1AQ` | Overview from Lower Bay to the Hudson River | 40 m |
+
+### Other ENC cells
+
+Pass one unencrypted S-57 base `.000` file with usable depth or dredged-area
+polygons. Keep its matching `.001`, `.002`, and subsequent updates beside it.
+The viewer uses the chart's sounding datum and GDAL applies the updates at
+load time. Extract downloaded ZIP archives before passing the base file.
+S-63 encrypted charts and S-101 cells require a separate importer.
 
 ```sh
 ./build/harbor-flyover --grid-m 20 --exaggeration 4 /path/to/cell.000

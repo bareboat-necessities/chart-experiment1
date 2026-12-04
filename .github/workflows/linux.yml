@@ -33,18 +33,28 @@ jobs:
           build/harbor-flyover --prepare | tee warm-cache.log
           grep -q '^Built terrain:' cold-cache.log
           grep -q '^Cache hit:' warm-cache.log
-      - name: Render NOAA terrain under Vulkan validation
+      - name: Render Boston and New York terrain under Vulkan validation
         shell: bash
         run: |
           export XDG_CACHE_HOME="$RUNNER_TEMP/enc-cache"
           export VK_DRIVER_FILES
           VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          for style in underwater depth relief contours; do
-            log="vulkan-$style.log"
-            timeout 45s xvfb-run -a build/harbor-flyover --style "$style" --validation --frames 6 2>&1 | tee "$log"
+          render() {
+            local log="$1"
+            shift
+            timeout 45s xvfb-run -a build/harbor-flyover --validation --frames 6 "$@" 2>&1 | tee "$log"
             grep -q '^Submitted 6 Vulkan frames' "$log"
             if grep -Eq 'Validation Error|VUID-' "$log"; then
               exit 1
             fi
+          }
+          for style in underwater depth relief contours; do
+            render "vulkan-$style.log" --style "$style"
+          done
+          for entry in US5NYCDG:12 US5NYCCF:12 US4NY1AQ:40; do
+            cell="${entry%:*}"
+            grid="${entry#*:}"
+            bash scripts/download-demo.sh --cell "$cell"
+            render "vulkan-$cell.log" --style depth --grid-m "$grid" "data/ENC_ROOT/$cell/$cell.000"
           done

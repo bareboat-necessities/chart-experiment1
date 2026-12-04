@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.20)
+project(harbor_flyover VERSION 0.1.0 LANGUAGES CXX)
+
+include(CTest)
+include(GNUInstallDirs)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(GDAL 3.4 REQUIRED)
+find_package(Vulkan REQUIRED)
+find_package(glfw3 3.3 REQUIRED)
+find_program(GLSLC glslc REQUIRED)
+
+function(harbor_target target)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+function(embed_shader stage result)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/terrain.${stage}")
+    set(spv "${CMAKE_CURRENT_BINARY_DIR}/terrain_${stage}.spv")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/terrain_${stage}_spv.hpp")
+    set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake")
+    add_custom_command(
+        OUTPUT "${header}"
+        BYPRODUCTS "${spv}"
+        COMMAND "${GLSLC}" --target-env=vulkan1.0 -O "${source}" -o "${spv}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${spv}" "-DOUTPUT=${header}"
+                "-DNAME=terrain_${stage}" -P "${embed_script}"
+        DEPENDS "${source}" "${embed_script}"
+        VERBATIM
+    )
+    set(${result} "${header}" PARENT_SCOPE)
+endfunction()
+
+embed_shader(vert terrain_vertex_shader)
+embed_shader(frag terrain_fragment_shader)
+
+add_library(harbor-terrain STATIC src/cache.cpp src/terrain.cpp)
+target_include_directories(harbor-terrain PUBLIC src)
+target_link_libraries(harbor-terrain PRIVATE GDAL::GDAL)
+harbor_target(harbor-terrain)
+
+add_executable(harbor-flyover src/main.cpp src/camera.cpp src/renderer.cpp
+    "${terrain_vertex_shader}" "${terrain_fragment_shader}")
+target_include_directories(harbor-flyover PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(harbor-flyover PRIVATE harbor-terrain glfw Vulkan::Vulkan)
+harbor_target(harbor-flyover)
+
+install(TARGETS harbor-flyover RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+if(BUILD_TESTING)
+    add_executable(harbor-cache-test tests/cache_test.cpp)
+    target_link_libraries(harbor-cache-test PRIVATE harbor-terrain)
+    harbor_target(harbor-cache-test)
+    add_test(NAME mesh-cache COMMAND harbor-cache-test)
+    add_test(NAME command-help COMMAND harbor-flyover --help)
+endif()

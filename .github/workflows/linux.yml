@@ -1,0 +1,46 @@
+name: Linux
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libgdal-dev libglfw3-dev libvulkan-dev glslc \
+            mesa-vulkan-drivers vulkan-validationlayers xvfb xauth curl unzip
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: Reconstruct NOAA Boston terrain and verify cache reuse
+        shell: bash
+        run: |
+          bash scripts/download-demo.sh
+          export XDG_CACHE_HOME="$RUNNER_TEMP/enc-cache"
+          build/harbor-flyover --prepare | tee cold-cache.log
+          build/harbor-flyover --prepare | tee warm-cache.log
+          grep -q '^Built terrain:' cold-cache.log
+          grep -q '^Cache hit:' warm-cache.log
+      - name: Render NOAA terrain under Vulkan validation
+        shell: bash
+        run: |
+          export XDG_CACHE_HOME="$RUNNER_TEMP/enc-cache"
+          export VK_DRIVER_FILES
+          VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          timeout 45s xvfb-run -a build/harbor-flyover --validation --frames 6 2>&1 | tee vulkan.log
+          grep -q '^Submitted 6 Vulkan frames' vulkan.log
+          if grep -Eq 'Validation Error|VUID-' vulkan.log; then
+            exit 1
+          fi

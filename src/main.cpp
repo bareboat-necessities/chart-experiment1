@@ -316,6 +316,16 @@ void cursorMoved(GLFWwindow* window, double x, double y) {
     input.cursor.emplace(x, y);
 }
 
+bool movementHeld(GLFWwindow* window) {
+    for (const int key : {GLFW_KEY_RIGHT, GLFW_KEY_LEFT, GLFW_KEY_UP, GLFW_KEY_DOWN, GLFW_KEY_W, GLFW_KEY_S,
+                          GLFW_KEY_D, GLFW_KEY_A, GLFW_KEY_E, GLFW_KEY_Q}) {
+        if (glfwGetKey(window, key) == GLFW_PRESS) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void pollMovement(GLFWwindow* window, Camera& camera, float dt, float depthExaggeration) {
     const auto pressed = [window](int key) { return glfwGetKey(window, key) == GLFW_PRESS; };
     const auto axis = [&](int positive, int negative) {
@@ -363,8 +373,16 @@ void runViewer(const Options& options, const Mesh& mesh) {
     harbor::Renderer renderer(window.get(), mesh, options.validation);
     auto lastFrame = Clock::now();
     int frames{};
+    bool idle = false;
     while (!glfwWindowShouldClose(window.get())) {
-        glfwPollEvents();
+        // With the tour paused and no flight key held, nothing changes until
+        // input arrives: sleep instead of redrawing an identical frame.
+        if (idle) {
+            glfwWaitEvents();
+            lastFrame = Clock::now();
+        } else {
+            glfwPollEvents();
+        }
         if (glfwWindowShouldClose(window.get())) {
             break;
         }
@@ -387,6 +405,7 @@ void runViewer(const Options& options, const Mesh& mesh) {
             std::cout << "Submitted " << frames << " Vulkan frames\n";
             break;
         }
+        idle = submitted && options.frames == 0 && !camera.animating() && !movementHeld(window.get());
     }
 }
 

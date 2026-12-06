@@ -4,8 +4,13 @@ project(harbor_flyover VERSION 0.1.0 LANGUAGES CXX)
 include(CTest)
 include(GNUInstallDirs)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# A plain `cmake -B build` would otherwise build without optimisation.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 find_package(GDAL 3.4 REQUIRED)
+find_package(Threads REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(glfw3 3.3 REQUIRED)
 find_program(GLSLC glslc REQUIRED)
@@ -41,7 +46,7 @@ embed_shader(water frag water_fragment_shader)
 
 add_library(harbor-terrain STATIC src/cache.cpp src/elevation_raster.cpp src/enc_features.cpp src/terrain.cpp)
 target_include_directories(harbor-terrain PUBLIC src)
-target_link_libraries(harbor-terrain PRIVATE GDAL::GDAL)
+target_link_libraries(harbor-terrain PRIVATE GDAL::GDAL PUBLIC Threads::Threads)
 harbor_target(harbor-terrain)
 
 add_executable(harbor-flyover src/main.cpp src/camera.cpp src/renderer.cpp

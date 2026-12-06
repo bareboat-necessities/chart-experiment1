@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <span>
@@ -26,7 +27,7 @@ namespace fs = std::filesystem;
 
 // Bump this when either the encoding or terrain generation changes. The tag is
 // also included in the fingerprint so differently versioned viewers can coexist.
-constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '5'};
+constexpr std::array<char, 8> formatTag{'E', 'N', 'C', 'M', 'E', 'S', 'H', '6'};
 constexpr std::size_t fingerprintLength = 16;
 constexpr std::size_t vertexCountOffset = formatTag.size() + fingerprintLength;
 constexpr std::size_t indexCountOffset = vertexCountOffset + sizeof(std::uint32_t);
@@ -63,13 +64,30 @@ UInt getInteger(std::span<const std::byte> bytes) {
     return value;
 }
 
+// XXH64 over the little-endian byte stream. It reads eight bytes per step,
+// so hashing large meshes and rasters costs a fraction of a byte-wise hash.
+// The cache checksum detects stale/damaged local data.
 class Checksum {
 public:
     void add(std::span<const std::byte> bytes) {
-        for (const auto byte : bytes) {
-            value_ ^= std::to_integer<std::uint64_t>(byte);
-            value_ *= 1'099'511'628'211ULL;
+        total_ += bytes.size();
+        if (buffered_ > 0) {
+            const auto take = std::min(bytes.size(), buffer_.size() - buffered_);
+            std::ranges::copy(bytes.first(take), buffer_.begin() + static_cast<std::ptrdiff_t>(buffered_));
+            buffered_ += take;
+            bytes = bytes.subspan(take);
+            if (buffered_ < buffer_.size()) {
+                return;
+            }
+            consumeStripe(buffer_);
+            buffered_ = 0;
         }
+        while (bytes.size() >= stripeSize) {
+            consumeStripe(bytes.first(stripeSize));
+            bytes = bytes.subspan(stripeSize);
+        }
+        std::ranges::copy(bytes, buffer_.begin());
+        buffered_ = bytes.size();
     }
 
     void addInteger(std::uint64_t value) {
@@ -78,11 +96,66 @@ public:
         add(bytes);
     }
 
-    [[nodiscard]] std::uint64_t value() const { return value_; }
+    [[nodiscard]] std::uint64_t value() const {
+        std::uint64_t hash = total_ >= stripeSize
+            ? std::rotl(lanes_[0], 1) + std::rotl(lanes_[1], 7) + std::rotl(lanes_[2], 12) + std::rotl(lanes_[3], 18)
+            : prime5;
+        if (total_ >= stripeSize) {
+            for (const auto lane : lanes_) {
+                hash = (hash ^ round(0, lane)) * prime1 + prime4;
+            }
+        }
+        hash += total_;
+        auto tail = std::span(buffer_).first(buffered_);
+        for (; tail.size() >= 8; tail = tail.subspan(8)) {
+            hash = std::rotl(hash ^ round(0, getInteger<std::uint64_t>(tail)), 27) * prime1 + prime4;
+        }
+        if (tail.size() >= 4) {
+            hash = std::rotl(hash ^ getInteger<std::uint32_t>(tail) * prime1, 23) * prime2 + prime3;
+            tail = tail.subspan(4);
+        }
+        for (const auto byte : tail) {
+            hash = std::rotl(hash ^ std::to_integer<std::uint64_t>(byte) * prime5, 11) * prime1;
+        }
+        hash ^= hash >> 33;
+        hash *= prime2;
+        hash ^= hash >> 29;
+        hash *= prime3;
+        return hash ^ (hash >> 32);
+    }
 
 private:
-    // FNV-1a 64. The cache checksum detects stale/damaged local data.
-    std::uint64_t value_ = 14'695'981'039'346'656'037ULL;
+    static constexpr std::uint64_t prime1 = 0x9E3779B185EBCA87ULL;
+    static constexpr std::uint64_t prime2 = 0xC2B2AE3D27D4EB4FULL;
+    static constexpr std::uint64_t prime3 = 0x165667B19E3779F9ULL;
+    static constexpr std::uint64_t prime4 = 0x85EBCA77C2B2AE63ULL;
+    static constexpr std::uint64_t prime5 = 0x27D4EB2F165667C5ULL;
+    static constexpr std::size_t stripeSize = 32;
+
+    static std::uint64_t round(std::uint64_t accumulator, std::uint64_t input) {
+        return std::rotl(accumulator + input * prime2, 31) * prime1;
+    }
+
+    static std::uint64_t load(std::span<const std::byte> bytes) {
+        if constexpr (std::endian::native == std::endian::little) {
+            std::uint64_t value;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            return value;
+        } else {
+            return getInteger<std::uint64_t>(bytes);
+        }
+    }
+
+    void consumeStripe(std::span<const std::byte> stripe) {
+        for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
+            lanes_[lane] = round(lanes_[lane], load(stripe.subspan(lane * 8)));
+        }
+    }
+
+    std::array<std::uint64_t, 4> lanes_{prime1 + prime2, prime2, 0, 0 - prime1};
+    std::array<std::byte, stripeSize> buffer_{};
+    std::size_t buffered_ = 0;
+    std::uint64_t total_ = 0;
 };
 
 constexpr std::string_view hexDigits = "0123456789abcdef";

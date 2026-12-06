@@ -21,6 +21,8 @@ public:
     void move(float forward, float side, float vertical, float speedFactor, float seconds,
               float depthExaggeration);
     void advance(float seconds);
+    // Whether advance() moves the camera on its own, so frames must keep coming.
+    [[nodiscard]] bool animating() const { return touring_ && !paused_; }
     Frame frame(float aspect, float depthExaggeration, float landExaggeration, TerrainStyle style) const;
 
 private:

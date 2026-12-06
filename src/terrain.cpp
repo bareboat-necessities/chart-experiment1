@@ -5,15 +5,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -624,10 +628,10 @@ public:
         OGREnvelope bounds;
         patch.getEnvelope(&bounds);
         const auto contains = [&patch, &bounds](const Region& region) {
-            return region.bounds.Contains(bounds) && region.shape->Contains(&patch);
+            return region.bounds.Contains(bounds) && region.contains(patch);
         };
         const auto intersects = [&patch, &bounds](const Region& region) {
-            return region.bounds.Intersects(bounds) && region.shape->Intersects(&patch);
+            return region.bounds.Intersects(bounds) && region.intersects(patch);
         };
         return std::ranges::any_of(surface_, contains) &&
             (covered_.empty() || std::ranges::any_of(covered_, contains)) &&
@@ -635,16 +639,35 @@ public:
     }
 
 private:
+    // Each region is converted to GEOS once and indexed on first use, instead
+    // of on every point and patch test.
     struct Region {
-        explicit Region(const OGRGeometry& geometry) : shape(&geometry) { geometry.getEnvelope(&bounds); }
+        explicit Region(const OGRGeometry& geometry)
+            : shape(&geometry), prepared(OGRCreatePreparedGeometry(handle(geometry))) {
+            geometry.getEnvelope(&bounds);
+        }
 
         bool intersects(const OGRPoint& point) const {
             return point.getX() >= bounds.MinX && point.getX() <= bounds.MaxX &&
                 point.getY() >= bounds.MinY && point.getY() <= bounds.MaxY &&
-                shape->Intersects(&point);
+                (prepared ? OGRPreparedGeometryIntersects(prepared.get(), handle(point)) : shape->Intersects(&point));
+        }
+
+        bool intersects(const OGRGeometry& geometry) const {
+            return prepared ? OGRPreparedGeometryIntersects(prepared.get(), handle(geometry)) : shape->Intersects(&geometry);
+        }
+
+        bool contains(const OGRGeometry& geometry) const {
+            return prepared ? OGRPreparedGeometryContains(prepared.get(), handle(geometry)) : shape->Contains(&geometry);
+        }
+
+        // The C API takes mutable handles but does not modify the geometry.
+        static OGRGeometryH handle(const OGRGeometry& geometry) {
+            return OGRGeometry::ToHandle(const_cast<OGRGeometry*>(&geometry));
         }
 
         const OGRGeometry* shape;
+        OGRPreparedGeometryUniquePtr prepared;
         OGREnvelope bounds;
     };
 
@@ -906,12 +929,53 @@ std::vector<float> distanceToWater(const Grid& grid, const Masks& masks) {
     return distance;
 }
 
+// Run work(row) for every row, spreading rows over the hardware threads.
+// Rows are claimed one at a time, so uneven rows still balance.
+template <class Work>
+void forEachRow(int rows, Work work) {
+    const auto threads = static_cast<int>(std::min(std::max(1U, std::thread::hardware_concurrency()), 16U));
+    if (threads == 1 || rows < 2 * threads) {
+        for (int row = 0; row < rows; ++row) {
+            work(row);
+        }
+        return;
+    }
+    std::atomic<int> next{0};
+    std::exception_ptr failure;
+    std::mutex failureMutex;
+    const auto run = [&] {
+        try {
+            for (int row = next++; row < rows; row = next++) {
+                work(row);
+            }
+        } catch (...) {
+            const std::scoped_lock lock(failureMutex);
+            if (!failure) {
+                failure = std::current_exception();
+            }
+            next = rows;
+        }
+    };
+    {
+        std::vector<std::jthread> helpers;
+        helpers.reserve(static_cast<std::size_t>(threads - 1));
+        for (int i = 1; i < threads; ++i) {
+            helpers.emplace_back(run);
+        }
+        run();
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
 std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Masks& masks,
                              const SampleTree& samples, const SampleTree* elevations,
                              std::span<const float> rasterElevations) {
     std::vector<Node> nodes(grid.size());
     const auto shoreDistances = elevations ? distanceToWater(grid, masks) : std::vector<float>{};
-    for (int row = 0; row < grid.height; ++row) {
+    // Every node reads only shared, immutable inputs and writes its own slot.
+    forEachRow(grid.height, [&](int row) {
         for (int column = 0; column < grid.width; ++column) {
             const auto i = grid.index(column, row);
             if (masks.isLand(i)) {
@@ -932,7 +996,7 @@ std::vector<Node> sampleGrid(const Bathymetry& data, const Grid& grid, const Mas
                 }
             }
         }
-    }
+    });
     return nodes;
 }
 

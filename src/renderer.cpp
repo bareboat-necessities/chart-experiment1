@@ -210,6 +210,7 @@ struct Renderer::Impl {
 
     void initialize(const Mesh& source, bool validation);
     bool draw(const Frame& frame);
+    bool needsRedraw() const { return swapchainDirty; }
 
 private:
     void createInstance(bool validation);
@@ -905,5 +906,6 @@ Renderer::Renderer(GLFWwindow* window, const Mesh& mesh, bool validation)
 Renderer::~Renderer() = default;
 
 bool Renderer::draw(const Frame& frame) { return impl_->draw(frame); }
+bool Renderer::needsRedraw() const { return impl_->needsRedraw(); }
 
 } // namespace harbor

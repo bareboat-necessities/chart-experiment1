@@ -33,6 +33,9 @@ public:
 
     // Returns true when a frame is submitted. A minimized window has no framebuffer.
     bool draw(const Frame& frame);
+    // True when the last presentation asked for a swapchain rebuild, so the
+    // window still needs another frame even if nothing in the scene changed.
+    bool needsRedraw() const;
 
 private:
     struct Impl;

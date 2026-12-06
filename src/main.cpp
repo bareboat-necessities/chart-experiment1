@@ -389,8 +389,10 @@ void runViewer(const Options& options, const Mesh& mesh) {
         int width{}, height{};
         glfwGetFramebufferSize(window.get(), &width, &height);
         if (width == 0 || height == 0) {
+            // This wait may consume the restore event, so draw on the next pass.
             glfwWaitEvents();
             lastFrame = Clock::now();
+            idle = false;
             continue;
         }
         const auto now = Clock::now();
@@ -405,7 +407,8 @@ void runViewer(const Options& options, const Mesh& mesh) {
             std::cout << "Submitted " << frames << " Vulkan frames\n";
             break;
         }
-        idle = submitted && options.frames == 0 && !camera.animating() && !movementHeld(window.get());
+        idle = submitted && options.frames == 0 && !renderer.needsRedraw() && !camera.animating() &&
+               !movementHeld(window.get());
     }
 }
 
